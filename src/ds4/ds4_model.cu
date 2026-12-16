@@ -4041,6 +4041,7 @@ struct Model::Impl {
         if (!chain.configure(std::getenv("MAYA_DS4_CHAIN"), g.nl, part_lo, !o.remote_part.empty(), o.dspark,
                              o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err)) return false;
         if (chain.enabled()) {
+            chain.lookup = o.lookup;
             part_hi = chain.end(g.nl);
             front_only = part_hi < g.nl;   // neither front nor relay owns a fallback copy
             if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS"))
@@ -20441,6 +20442,7 @@ struct Model::Impl {
         for (int il = 0; il < g.nl; ++il)
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
                 Layer& l = member(L[(size_t) il], m);
+                if (chain.enabled() && away(l.il)) continue;
                 RingBatch& b = rb[(size_t) l.dev];
                 if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
                     cudaSetDevice(devs[(size_t) l.dev].id);

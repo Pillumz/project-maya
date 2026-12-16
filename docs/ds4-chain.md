@@ -4,7 +4,7 @@ The `ds4-lan` fork starts at mw00/project-maya `f8cbd3e0` (1.2.19). The Linux lo
 
 ## Launch contract
 
-Use the same engine revision, model shard hashes, context, chunk size and tokenizer on all hosts. Generate each pack locally (the index contains local paths). Verify the shard hashes separately: the v2 hello checks geometry, cuts and adjacent roles and does not authenticate the model or peer. The current loader expects a complete pack. Do not substitute sparse files with missing ranges.
+Use the same engine revision, model shard hashes, context, chunk size and tokenizer on all hosts. Generate each pack locally (the index contains local paths). Verify the shard hashes separately: the chain hello checks geometry, cuts and adjacent roles and does not authenticate the model or peer. The current loader expects a complete pack. Do not substitute sparse files with missing ranges.
 
 One text conversation, one GPU per host. Start the tail first. Chain listeners bind IPv4 loopback. Forward each port over a private authenticated tunnel: on the relay forward `127.0.0.1:18093` to the tail's `127.0.0.1:8093`; on the front forward `127.0.0.1:18092` to the relay's `127.0.0.1:8092`. Use `ssh -NT -o ExitOnForwardFailure=yes -L ...` with verified host keys. Keep pool sockets private. They have no authentication.
 
@@ -28,6 +28,10 @@ Add `--threads on --parallel 1 --dspark none --vision off --mmap-experts off --s
 The relay owns independent upstream and downstream links. A failed downstream link requires restarting the affected chain and replaying the input. A partial stage cannot take over missing layers. TCP is required even for the loopback test. Chain mode disables CUDA graph replay.
 
 Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The default planner uses the routing profile and the available memory at startup. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
+
+## Prompt lookup
+
+Use `--suffix-draft 0` on all three stages for the v2 baseline. For speculative prompt lookup use the same positive value (e.g. 3) on all stages. This selects v3, which reserves rollback buffers and rejects peers without verification support. The front proposes continuations from matching suffixes already in the conversation. Each stage runs its own layers over the proposed window. The tail verifies and returns the accepted prefix length and next token; the relay and front roll back rejected positions. Collect the `prompt lookup:` diagnostics and time complete tasks. DSpark proposals remain disabled.
 
 ## Replaying a placement
 

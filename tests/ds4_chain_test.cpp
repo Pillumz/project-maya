@@ -64,9 +64,24 @@ struct Stage {
     }
     Xfer hand_xfer(void*, Dev&, int n, bool) { return {1, {n*part_hand_row()}, {rows.data()}, {rows.data()}}; }
     Xfer chunk_xfer(void*, Chunk&, int n, bool b) { return hand_xfer(nullptr, devs[0], n, b); }
-    void rollback(int64_t, int, int) { std::abort(); }
+    void rollback(int64_t at, int n, int keep) {
+        CHECK(pos==at+n && keep>0 && keep<=n);
+        pos=at+keep;
+    }
     bool draft(...) { std::abort(); }
-    bool verify(...) { std::abort(); }
+    bool verify(int y, const std::vector<int>& draft_ids, float t, float tp, int tk, float mp,
+                uint64_t seed, uint64_t counter, int& acc, int& next, std::string& err) {
+        if (part_link()) return part_verify(y,draft_ids,t,tp,tk,mp,seed,counter,acc,next,err);
+        CHECK(chain.stage==3 && chain.lookup && y==77 && counter==21 && seed==45);
+        const int64_t at=pos;
+        const int n=(int)draft_ids.size()+1;
+        compute(n,part_cur); pos+=n;
+        acc=0;
+        while (acc<n-1 && draft_ids[acc]==80+acc) ++acc;
+        next=80+acc;
+        rollback(at,n,acc+1);
+        return true;
+    }
     bool feed_windows(...) { std::abort(); }
     bool forward_chunks(int*, int, int, std::string&) { std::abort(); }
     void reset() { pos=0; if (part_link()) part_mirror(part::kReset, {}); }
@@ -180,6 +195,25 @@ void exercise() {
     CHECK(c.begins==1 && c.pins==1 && c.marks==1 && c.biases==1 && c.pen_n==42);
     CHECK(c.pos==2 && b.pos==2 && b.part_tx_bytes>17*92192 && a.part_tx_bytes>17*92192);
 }
+void suffix() {
+    Stage a(0,true), b(15,true), c(30,false);
+    a.chain.lookup=b.chain.lookup=c.chain.lookup=true;
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    std::string err;
+    int64_t expected=0;
+    for (int keep : {0,1,3,2}) {
+        std::vector<int> ids={80,81,82};
+        if (keep<3) ids[keep]=55;
+        int acc=-1, next=-1;
+        CHECK(a.verify(77,ids,0,1,1,0,45,21,acc,next,err));
+        expected+=keep+1;
+        CHECK(acc==keep && next==80+keep && a.pos==expected);
+        CHECK(a.sample(0,1,1,0,0,0)==100+expected);
+    }
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    CHECK(b.pos==expected && c.pos==expected);
+}
 void failure() {
     Stage a(0,true), b(15,true), c(30,false);
     c.fail_sample=true;
@@ -218,7 +252,13 @@ int main() {
         CHECK(relay.part_keep_source(1));
     }
     exercise();
+    suffix();
     failure();
+    {
+        Stage b(15,true), c(30,false);
+        b.chain.lookup=true;
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
+    }
     Stage bad(15,true,"15,29"), tail(30,false);
     auto worker=tail.serve_one(); CHECK(!bad.link(tail)); worker.join();
     std::puts("ds4_chain_test: OK");

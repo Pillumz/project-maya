@@ -338,7 +338,7 @@ bool part_connect(std::string& err) {
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
     part::Writer w;
-    w.put<uint32_t>(chain.enabled() ? 2 : 1);
+    w.put<uint32_t>(chain.version());
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
@@ -1061,8 +1061,8 @@ std::string part_session() {
         if (op == part::kBye) return "the link closed";
         if (chain.enabled()) {
             if ((!greeted && op != part::kHello) || (greeted && op == part::kHello)) return "expected one chain hello";
-            if (op == part::kShm || op == part::kDraft || op == part::kVerify) {
-                part_reply_send(1, "chain requires TCP, no speculative decoding");
+            if (op == part::kShm || op == part::kDraft || (op == part::kVerify && !chain.lookup)) {
+                part_reply_send(1, "chain requires TCP and negotiated suffix verification; no DSpark");
                 return "unsupported chain command";
             }
         }
@@ -1080,7 +1080,7 @@ std::string part_session() {
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
             const int mtp = r.get<int32_t>();
-            if (r.bad || version != (chain.enabled() ? 2u : 1u) || !chain.matches(r, -1))
+            if (r.bad || version != chain.version() || !chain.matches(r, -1))
                 ok = false, err = "incompatible pool protocol, layer cuts or stage";
             else if (chain.enabled() && (mtp || (chain.relay() && !part_link())))
                 ok = false, err = "chain needs a connected downstream and no drafter";
@@ -1128,11 +1128,11 @@ std::string part_session() {
             const uint64_t seed = r.get<uint64_t>(), counter = r.get<uint64_t>();
             const int64_t p0 = r.get<int64_t>();
             const int T = r.get<int32_t>();
-            (void) r.get<int32_t>();
-            (void) r.get<int32_t>();
-            const uint8_t* tq = r.bytes((size_t) std::max(0, T) * 4);
+            const int lr = r.get<int32_t>(), sr = r.get<int32_t>();
+            const uint8_t* tq = T > 0 && T <= kWin ? r.bytes((size_t) T * 4) : nullptr;
             PartRows pr;
-            if (r.bad || tq == nullptr || T < 1 || !part_rows_parse(r, pr)) ok = false, err = "a bad verify";
+            if (r.bad || tq == nullptr || lr != T || sr != 0 || !part_rows_parse(r, pr) || pr.T != T || pr.r0 != 0)
+                ok = false, err = "a bad verify";
             else if (p0 != pos) ok = false, err = "a verify at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
                 std::vector<int> ids((size_t) T);

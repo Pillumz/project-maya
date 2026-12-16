@@ -7,7 +7,9 @@ namespace maya::ds4::part {
 
 struct Chain {
     int first = 0, second = 0, stage = 0;   // stages 1..3; 0 preserves the original two-peer protocol
+    bool lookup = false;   // suffix lookup: all stages must reserve rollback buffers
     bool enabled() const { return stage != 0; }
+    uint32_t version() const { return enabled() ? (lookup ? 3u : 2u) : 1u; }
     bool relay() const { return stage == 2; }
     int end(int nl) const { return stage == 1 ? first : relay() ? second : nl; }
 
