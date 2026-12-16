@@ -11,6 +11,10 @@
 // One conversation (--parallel 1); no pictures, no slots and no log-probabilities through the link (each falls back).
 
 // ---- state
+// A relay receives exactly as a part does, then runs the same front path on its own output.
+// The reader exclusively receives upstream frames; pc and its sender belong to the downstream link.
+part::Chain chain;
+part::Conn upstream;
 int part_lo = 0, part_hi = 1 << 30;   // the trunk layers this process runs now (a front with a live link: [0, K))
 bool part_srv = false;                // this process is a part server
 bool front_only = false;              // a front that holds only its own layers (MAYA_MIXED_FRONT): no fallback
@@ -98,7 +102,7 @@ std::vector<std::vector<uint8_t>> prx_pool;   // frames' buffers to use again (a
 bool prx_run = false;                         // a run of chunks is being read (the reader holds back past two waiting)
 double prx_wait_ms = 0, prx_copy_ms = 0;      // a run: waiting for the front's rows; copying them out of the block
 void prx_recycle(std::unique_ptr<PartRows>& f) {   // (prx_mu held)
-    if (f != nullptr && f->buf.capacity() > (1u << 20) && prx_pool.size() < 4) prx_pool.push_back(std::move(f->buf));
+    if (!chain.enabled() && f != nullptr && f->buf.capacity() > (1u << 20) && prx_pool.size() < 4) prx_pool.push_back(std::move(f->buf));
     f.reset();
 }
 // pre-drafting: the part drafts the next round right after a verify, with the last draft call's arguments
@@ -220,10 +224,11 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     }
     pr.T = r.get<int32_t>();
     pr.r0 = r.get<int32_t>();
-    if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T)) return false;
+    if (r.bad || pr.T < 0 || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T)) return false;
     pr.src.clear();
     for (const M& m : ms) {
-        if (m.sidx < 0 || m.sidx >= (int) srcs.size()) return false;
+        if (m.sidx < 0 || m.sidx >= (int) srcs.size() || m.gf < 0 || m.ng < 0 ||
+            m.gf > srcs[(size_t) m.sidx].cap - (int64_t) m.ng) return false;
         PartRows::S s{m.sidx, m.gf, m.ng, nullptr, nullptr};
         if (m.hc) s.ckv = r.bytes((size_t) m.ng * ckv_rb());
         if (m.hi) s.ik = r.bytes((size_t) m.ng * ik_rb());
@@ -305,15 +310,15 @@ bool part_reply(std::vector<uint8_t>& out, std::string& err, int timeout_ms = -1
 }
 // the link is gone: the front takes every layer back; the conversation is read again before the next call uses it
 void part_lost(const std::string& why) {
-    if (pc != nullptr && part_hi < g.nl)
+    if (!front_only && pc != nullptr && part_hi < g.nl)
         std::fprintf(stderr, "ds4 pool: the link to the part failed (%s) - this PC runs every layer from here\n",
                      why.c_str());
     if (pc != nullptr) pc->close();
     if (!front_only) part_hi = 1 << 30;
     if (front_only && !front_dead) {
         front_dead = true;
-        std::fprintf(stderr, "ds4 pool: MAYA_MIXED_FRONT: the second GPU's engine is gone (%s) - this engine holds only "
-                             "layers 0-%d, so it ends after this request\n", why.c_str(), part_hi - 1);
+        std::fprintf(stderr, "ds4 pool: downstream failure (%s); only layers [%d,%d) are local, no fallback\n",
+                     why.c_str(), part_lo, part_hi);
     }
     part_failed = true;
     part_pending = true;
@@ -324,13 +329,14 @@ bool part_connect(std::string& err) {
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
     part::Writer w;
-    w.put<uint32_t>(1);
+    w.put<uint32_t>(chain.enabled() ? 2 : 1);
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
     w.put<int64_t>(o.max_context);
     w.put<int32_t>(chunk);
     w.put<int32_t>(g.n_mtp);
+    chain.write(w);
     if (!pc->send_frame(part::kHello, w.b.data(), w.b.size())) {
         err = "pool: " + pc->last_error();
         return false;
@@ -351,6 +357,11 @@ bool part_connect(std::string& err) {
         pc->close();
         return false;
     }
+    if (!chain.matches(r, 1)) {
+        err = "pool: downstream did not acknowledge this chain and stage";
+        pc->close();
+        return false;
+    }
     if (front_only && K != part_hi) {
         err = "the part starts at layer " + std::to_string(K) + ", this front ends at " + std::to_string(part_hi);
         pc->close();
@@ -361,9 +372,12 @@ bool part_connect(std::string& err) {
     part_src_list(K);
     part_pending = false;
     part_failed = false;
-    std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
-                 "source(s) shipped, %zu bytes a row\n",
-                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
+    if (chain.enabled())
+        std::fprintf(stderr, "ds4 chain: stage=%d local=[%d,%d) next=%s (%s) kv_sources=%zu row_bytes=%zu\n",
+                     chain.stage, part_lo, K, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
+    else
+        std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
+                     "source(s) shipped, %zu bytes a row\n", K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
     return true;
 }
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
@@ -553,6 +567,9 @@ int part_sample(float temperature, float top_p, int top_k, float min_p, uint64_t
     part::Reader r(rep);
     (void) r.get<int32_t>();
     const int t = r.get<int32_t>();
+    if (chain.enabled() && part_trace())
+        std::fprintf(stderr, "ds4 chain: stage=%d op=sample_reply pos=%lld waits=%lld cumulative_wait_ms=%.3f\n",
+                     chain.stage, (long long) pos, (long long) part_waits, part_wait_ms);
     if (r.bad) return -2;
     part_take_pre(r, t);
     return t;
@@ -582,6 +599,10 @@ bool part_restore_check(int64_t limit, bool here, int64_t here_pos) {
 // the conversation's first keep tokens read again through every layer here (after the link failed); logits: the last
 // row's, for a sample
 bool part_recover(int64_t keep, bool logits, std::string& err) {
+    if (chain.enabled()) {
+        err = "MAYA_DS4_CHAIN: lost a stage; no local fallback, restart the chain";
+        return false;
+    }
     if (front_only) {
         err = "two GPUs (--mixed-gpus): the other GPU's engine is gone, so this request cannot finish - the next one "
               "runs the model on one GPU";
@@ -611,7 +632,7 @@ bool part_shm_setup(size_t cap, std::string& why) {
         const char* e = std::getenv("MAYA_MIXED_SHM");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (!on || (part_host != "127.0.0.1" && part_host != "localhost")) return false;
+    if (chain.enabled() || !on || (part_host != "127.0.0.1" && part_host != "localhost")) return false;
     if (!pshm.create(cap, why)) return false;
     if (cudaHostRegister(pshm.base(), pshm.bytes(), cudaHostRegisterPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -863,6 +884,8 @@ bool part_chunk_in(int k, std::string& err) {
         }
     }
     prx_wait_ms += now_ms() - tw;
+    // Leave the disconnect marker for the outer run, too. Otherwise it waits for a nonexistent end frame.
+    if (prx_chunks.front()->k == -2) { err = "pool: the link closed"; return false; }
     if (prx_chunks.front()->k == -1) {   // (the front's run ended: left in the queue for the main thread)
         std::fprintf(stderr, "ds4 pool: the front's run ended before its chunk %d\n", k);
         err = kHalted;
@@ -884,8 +907,13 @@ void part_reader_loop() {
     for (;;) {
         uint32_t op = 0;
         std::vector<uint8_t> b;
-        pc->set_timeout(0);
-        const bool ok = pc->recv_frame(op, b);
+        if (chain.enabled()) {
+            // Backpressure before allocating the next TCP frame. Two prx_hold buffers may still be in flight.
+            std::unique_lock<std::mutex> lk(prx_mu);
+            prx_cv.wait(lk, [this] { return !prx_run || prx_chunks.empty(); });
+        }
+        upstream.set_timeout(0);
+        const bool ok = upstream.recv_frame(op, b) && !(chain.enabled() && op == part::kChunkShm);
         if (ok && op == part::kChunkShm) {   // (a chunk's rows in the shared block: copied out, its slot freed)
             part::Reader r(b);
             const int sl = r.get<int32_t>();
@@ -933,6 +961,7 @@ void part_reader_loop() {
             part::Reader r(f->buf);
             f->k = r.get<int32_t>();
             if (f->k >= 0) {
+                if (chain.enabled() && !prx_run) continue;   // drain a cancelled run without retaining its payloads
                 if (!part_rows_parse(r, *f)) f->k = -3;
             } else {   // (the run's end: the front's tokens taken, its own run done)
                 f->T = r.get<int32_t>();
@@ -954,18 +983,17 @@ bool part_reply_send(int32_t st, const std::string& msg, const part::Writer* w =
         part_busy_ms = 0;
         if (w != nullptr) h.put_bytes(w->b.data(), w->b.size());   // (one send: the answer in the header's packet)
     }
-    return pc->send_frame(part::kReply, h.b.data(), h.b.size());
+    return upstream.send_frame(part::kReply, h.b.data(), h.b.size());
 }
 // the part server's loop: one front at a time; each connection starts from an empty conversation
 bool part_serve(int port, std::string& err) {
-    pc = std::make_unique<part::Conn>();
-    if (!pc->listen(port, err)) return false;
-    std::fprintf(stderr, "ds4 pool: part server on port %d, layers %d-%d, the head%s\n", port, part_lo, g.nl - 1,
-                 g.n_mtp > 0 ? " and the drafter" : "");
+    if (!upstream.listen(port, err)) return false;
+    std::fprintf(stderr, "ds4 pool: part server on port %d, layers %d-%d%s\n", port, part_lo, chain.end(g.nl) - 1,
+                 chain.relay() ? ", relay" : g.n_mtp > 0 ? ", the head and the drafter" : ", the head");
     std::fflush(stderr);
     for (;;) {
-        if (!pc->accept(err)) return false;
-        std::fprintf(stderr, "ds4 pool: front %s connected\n", pc->peer().c_str());
+        if (!upstream.accept(err)) return false;
+        std::fprintf(stderr, "ds4 pool: front %s connected\n", upstream.peer().c_str());
         reset();
         part_dargs = DraftArgs();
         prx_chunks.clear();
@@ -990,7 +1018,12 @@ bool part_serve(int port, std::string& err) {
                      "%.0f ms in %lld drafts; verify windows %.0f ms\n", part_busy_total - tb0, st.layer_ms - s0.layer_ms,
                      st.head_ms - s0.head_ms, (long long) (st.tokens - s0.tokens), st.draft_ms - s0.draft_ms,
                      (long long) (st.drafts_rounds - s0.drafts_rounds), st.verify_ms - s0.verify_ms);
-        pc->close();
+        {
+            std::lock_guard<std::mutex> lk(prx_mu);
+            prx_run = false;
+            prx_cv.notify_all();
+        }
+        upstream.close();
         if (rd.joinable()) rd.join();
         prx_chunks.clear();
         prx_ops.clear();
@@ -998,9 +1031,14 @@ bool part_serve(int port, std::string& err) {
         prx_hold[1].reset();
         std::fprintf(stderr, "ds4 pool: front gone (%s)\n", why.c_str());
         std::fflush(stderr);
+        if (chain.relay() && !part_link()) {
+            err = "chain relay lost its downstream link; restart the chain";
+            return false;
+        }
     }
 }
 std::string part_session() {
+    bool greeted = false;
     std::string fail;   // (the first failure: every answer after it says so)
     for (;;) {
         std::pair<uint32_t, std::vector<uint8_t>> m;
@@ -1012,6 +1050,13 @@ std::string part_session() {
         }
         const uint32_t op = m.first;
         if (op == part::kBye) return "the link closed";
+        if (chain.enabled()) {
+            if ((!greeted && op != part::kHello) || (greeted && op == part::kHello)) return "expected one chain hello";
+            if (op == part::kShm || op == part::kDraft || op == part::kVerify) {
+                part_reply_send(1, "chain requires TCP, no speculative decoding");
+                return "unsupported chain command";
+            }
+        }
         pp_mark(0);
         const double t_op = now_ms();
         part::Reader r(m.second);
@@ -1021,24 +1066,30 @@ std::string part_session() {
         switch (op) {
         case part::kHello: {
             reply = true;
-            (void) r.get<uint32_t>();
+            const uint32_t version = r.get<uint32_t>();
             const int nl = r.get<int32_t>(), dim = r.get<int32_t>(), vocab = r.get<int32_t>();
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
-            (void) r.get<int32_t>();
-            if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
+            const int mtp = r.get<int32_t>();
+            if (r.bad || version != (chain.enabled() ? 2u : 1u) || !chain.matches(r, -1))
+                ok = false, err = "incompatible pool protocol, layer cuts or stage";
+            else if (chain.enabled() && (mtp || (chain.relay() && !part_link())))
+                ok = false, err = "chain needs a connected downstream and no drafter";
+            else if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
             else if (ch > chunk) ok = false, err = "the front's prompt chunk " + std::to_string(ch) + " > " +
                                                       std::to_string(chunk);
             if (ok) {
                 char b[128];
-                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d", part_lo, g.nl - 1, chunk);
+                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d", part_lo, chain.end(g.nl) - 1, chunk);
                 part::Writer h;
                 h.put<int32_t>(0);
                 h.put_str(b);
                 h.put<int32_t>(part_lo);
-                pc->send_frame(part::kReply, h.b.data(), h.b.size());
+                chain.write(h);
+                if (!upstream.send_frame(part::kReply, h.b.data(), h.b.size())) return "hello reply failed";
+                greeted = true;
                 reply = false;
             }
             break;
@@ -1048,7 +1099,7 @@ std::string part_session() {
             const int T = r.get<int32_t>(), lr = r.get<int32_t>(), sr = r.get<int32_t>();
             const uint8_t* tk = r.bytes((size_t) std::max(0, T) * 4);
             PartRows pr;
-            if (r.bad || tk == nullptr || !part_rows_parse(r, pr)) ok = false, err = "a bad window";
+            if (r.bad || tk == nullptr || T < 1 || T > kWin || !part_rows_parse(r, pr)) ok = false, err = "a bad window";
             else if (p0 != pos) ok = false, err = "a window at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
                 std::vector<int> t((size_t) T);
@@ -1211,7 +1262,7 @@ std::string part_session() {
                 prx_recycle(prx_hold[0]);
                 prx_recycle(prx_hold[1]);
             }
-            if (!pc->ok()) return "the link closed";
+            if (!upstream.ok()) return "the link closed";
             if (ok && fail.empty()) {
                 w.put<int32_t>(run_ok ? 1 : 0);
             }
@@ -1227,7 +1278,9 @@ std::string part_session() {
             break;
         case part::kRestore: {
             reply = true;
-            const bool b = restore(r.get<int64_t>());
+            const int64_t limit = r.get<int64_t>();
+            const bool b = restore(limit);
+            if (chain.relay() && !part_restore_check(limit, b, pos)) ok = false, err = "chain restore mismatch";
             w.put<int32_t>(b ? 1 : 0);
             w.put<int64_t>(pos);
             break;
@@ -1260,9 +1313,12 @@ std::string part_session() {
         }
         case part::kLogprobs:
             break;   // (the front keeps none through the link)
-        case part::kSync:
+        case part::kSync: {
             reply = true;
+            std::vector<uint8_t> rep;
+            if (chain.relay()) ok = part_send(op, w) && part_reply(rep, err);
             break;
+        }
         case part::kShm: {   // (a front on this PC: the block its chunks' rows come through)
             reply = true;
             const std::string name = r.str();
@@ -1278,6 +1334,18 @@ std::string part_session() {
             err = "an unknown frame " + std::to_string(op);
             reply = true;
         }
+        // reset/checkpoint/mark already mirror themselves; begin/pin/sampling settings are normally
+        // mirrored by the public Model wrappers, which a part session does not call.
+        if (chain.relay() && ok && (op == part::kBegin || op == part::kPin || op == part::kPenalties || op == part::kBias)) {
+            part::Writer args;
+            args.b = std::move(m.second);
+            ok = !r.bad && part_send(op, args);
+        }
+        if (chain.relay() && !part_link()) ok = false, err = "chain lost its downstream link";
+        if (chain.enabled() && part_trace() && (op == part::kSample || op == part::kChunks))
+            std::fprintf(stderr, "ds4 chain: stage=%d op=%s pos=%lld wall_ms=%.3f ok=%d\n", chain.stage,
+                         op == part::kSample ? "sample" : "receive_prefill", (long long) pos,
+                         now_ms() - t_op, (int) (ok && fail.empty()));
         part_busy_ms += now_ms() - t_op;
         part_busy_total += now_ms() - t_op;
         if (!ok && fail.empty()) {
@@ -1285,9 +1353,10 @@ std::string part_session() {
             std::fprintf(stderr, "ds4 pool: %s\n", fail.c_str());
             std::fflush(stderr);
         }
-        if (reply && !pc->ok()) return "the link closed";
+        if (reply && !upstream.ok()) return "the link closed";
         if (reply && !part_reply_send(fail.empty() ? 0 : 1, fail, fail.empty() ? &w : nullptr))
             return "the link closed while answering";
+        if (chain.enabled() && reply && !fail.empty()) return fail;
         if (reply) pp_mark(9);
         pp_redirect = -1;
     }

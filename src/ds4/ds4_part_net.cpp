@@ -1,5 +1,6 @@
 // src/ds4/ds4_part_net.cpp - the pool's TCP link (ds4_part_net.hpp)
 #include "ds4_part_net.hpp"
+#include <cstdlib>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -147,7 +148,9 @@ bool Conn::listen(int port, std::string& err) {
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof one);
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    // Chain ports are private to a local tunnel. There is no auth on the engine protocol.
+    const char* chain = std::getenv("MAYA_DS4_CHAIN");
+    a.sin_addr.s_addr = htonl(chain && *chain ? INADDR_LOOPBACK : INADDR_ANY);
     a.sin_port = htons((unsigned short) port);
     if (bind(s, (sockaddr*) &a, sizeof a) != 0 || ::listen(s, 4) != 0) {
         part_close(s);
@@ -156,6 +159,16 @@ bool Conn::listen(int port, std::string& err) {
     }
     lfd_ = (long long) s;
     return true;
+}
+
+int Conn::listen_port() const {
+    sockaddr_in a{};
+#if defined(_WIN32)
+    int n = sizeof a;
+#else
+    socklen_t n = sizeof a;
+#endif
+    return lfd_ >= 0 && getsockname((sock_t) lfd_, (sockaddr*) &a, &n) == 0 ? ntohs(a.sin_port) : -1;
 }
 
 bool Conn::accept(std::string& err) {

@@ -1,0 +1,215 @@
+// Real part protocol, two TCP links, synthetic device arrays. No GPU or weights needed.
+#include "../src/ds4/ds4_chain.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#define CHECK(e) do { if (!(e)) { std::fprintf(stderr, "failed at %d: %s\n", __LINE__, #e); std::abort(); } } while (0)
+#define CK(e) CHECK((e) == 0)
+namespace maya::ds4 {
+using cudaStream_t = int;
+using cudaEvent_t = void*;
+constexpr int cudaSuccess = 0, cudaEventDisableTiming = 0, cudaHostRegisterPortable = 0;
+constexpr int cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, kWin = 16;
+int cudaEventCreateWithFlags(void** p, int) { *p = p; return 0; }
+int cudaMemcpyAsync(void* a, const void* b, size_t n, int, int) { std::memcpy(a, b, n); return 0; }
+int cudaEventSynchronize(void*) { return 0; }
+int cudaEventRecord(void*, int) { return 0; }
+int cudaStreamSynchronize(int) { return 0; }
+void cudaDeviceSynchronize() {}
+void cudaSetDevice(int) {}
+void cudaGetLastError() {}
+void cudaHostUnregister(void*) { std::abort(); }
+int cudaHostRegister(void*, size_t, int) { std::abort(); }
+double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct Stage {
+    struct Stats { int tokens=0, drafts_rounds=0, drafts_offered=0, drafts_accepted=0, draft_reached[8]{}, draft_kept[8]{};
+        double layer_ms=0, head_ms=0, draft_ms=0, verify_ms=0; } st;
+    struct { int dim=5120, nl=40, vocab=129280, n_mtp=0, hc=4; } g;
+    struct { int max_context=256; } o;
+    struct Dev { int id=0, st=0; } devs[1];
+    struct Layer { int dev=0, src=-1, ik_src=-1; } L[40];
+    struct Src { int layer, ratio; uint8_t* ckv[1]; uint8_t* ik[1]; int cap=256; };
+    std::vector<Src> srcs;
+    struct Xfer { int n; size_t bytes[1]; uint8_t* src[1]; uint8_t* dst[1]; };
+    struct FeedPlan { int64_t at=0; int n=0, logits_rows=0, slot=0, skip=0, cut_k=0, cut_r=0;
+        std::vector<int> ends, cone; };
+    struct Chunk {} c;
+    struct Run { std::vector<int> T; std::vector<int64_t> p0;
+        bool runs(int,int) const { return true; } int r0(int,int) const { return 0; } };
+    size_t topk_stride() const { return 512; }
+    size_t cand_stride() const { return 2048; }
+    size_t ckv_rb() const { return 288; }
+    size_t ik_rb() const { return 80; }
+    int chunk=4, chunk_min=1, max_drafts=0, fed_n=0, dq_top_k=0, pen_n=0;
+    int64_t pos=0, saved=0;
+    uint64_t dq_seed=0, dq_counter=0;
+    float dq_temp=0, dq_top_p=0, dq_min_p=0, pen_repeat=0, pen_freq=0, pen_present=0;
+    bool drafts_q=false, spec_win=false, halted=false;
+    const char* kHalted="halt";
+    std::vector<int> toks;
+    std::vector<uint8_t> rows, kv, index;
+    std::vector<std::unique_ptr<uint8_t[]>> pinned;
+    bool halloc(uint8_t*& p, size_t n, std::string&) {
+        pinned.emplace_back(new uint8_t[n]); p = pinned.back().get(); return true;
+    }
+    Xfer hand_xfer(void*, Dev&, int n, bool) { return {1, {n*part_hand_row()}, {rows.data()}, {rows.data()}}; }
+    Xfer chunk_xfer(void*, Chunk&, int n, bool b) { return hand_xfer(nullptr, devs[0], n, b); }
+    void rollback(int64_t, int, int) { std::abort(); }
+    bool draft(...) { std::abort(); }
+    bool verify(...) { std::abort(); }
+    bool feed_windows(...) { std::abort(); }
+    bool forward_chunks(int*, int, int, std::string&) { std::abort(); }
+    void reset() { pos=0; if (part_link()) part_mirror(part::kReset, {}); }
+    void checkpoint(int slot) {
+        saved=pos; part::Writer w; w.put<int32_t>(slot); part_mirror(part::kCheckpoint,w);
+    }
+    bool restore(int64_t limit) { if (saved > limit) return false; pos=saved; return true; }
+    int pins=0, marks=0, begins=0, biases=0;
+    bool fail_sample=false;
+    void pin() { ++pins; }
+    void mark(bool b) { ++marks; part::Writer w; w.put<uint8_t>(b); part_mirror(part::kMark,w); }
+    void begin_request() { ++begins; }
+    void set_logit_bias(const std::vector<std::pair<int,float>>& e) { biases += (int)e.size(); }
+
+#include "../src/ds4/ds4_part_impl.inc"
+
+    Stage(int from, bool outgoing, const char* cuts="15,30") {
+        std::string err;
+        CHECK(chain.configure(cuts, g.nl, from, outgoing, false, 1, false, err));
+        part_lo=from; part_hi=chain.end(g.nl); part_srv=from>0; front_only=outgoing;
+        part_timeout_ms=1000; part_host="127.0.0.1";
+        rows.resize(chunk*part_hand_row()); kv.resize(4*256*ckv_rb()); index.resize(4*256*ik_rb());
+        for (int i : {2,8,14,20}) {
+            const size_t s=srcs.size();
+            srcs.push_back({i, i==20 ? 1 : 2, {kv.data()+s*256*ckv_rb()}, {index.data()+s*256*ik_rb()}});
+            for (int j=i;j<40;++j) L[j].src=L[j].ik_src=(int)s;
+        }
+    }
+    std::thread serve_one() {
+        std::string err;
+        CHECK(upstream.listen(0,err));
+        return std::thread([this] {
+            std::string err;
+            CHECK(upstream.accept(err));
+            reset();
+            std::thread reader([this] { part_reader_loop(); });
+            part_session();
+            reader.join();
+            upstream.close();
+        });
+    }
+    bool link(Stage& next) {
+        part_port=next.upstream.listen_port(); std::string e;
+        CHECK(part_port>0);
+        return part_connect(e);
+    }
+    // The middle stage must send its own result, not relay the incoming activation or KV unchanged.
+    void compute(int n, const PartRows* in) {
+        std::string err;
+        if (in) {
+            CHECK(part_src_h2d(*in,0,0,err));
+            CHECK(part_hand_h2d(*in,hand_xfer(nullptr,devs[0],n,false),n,0,err));
+            CHECK(rows[0]==chain.stage-1 && rows[n*part_hand_row()-1]==chain.stage-1);
+            CHECK(in->src.size()==1 && in->src[0].sidx==chain.stage);
+            if (in->src[0].ng) CHECK(in->src[0].ckv[0]==chain.stage-1 && in->src[0].ik[0]==chain.stage-1);
+        }
+        std::fill(rows.begin(),rows.end(),chain.stage);
+        std::fill(kv.begin(),kv.end(),chain.stage);
+        std::fill(index.begin(),index.end(),chain.stage);
+    }
+    bool forward(const int* t, int n, int lr, std::string& err, int sr) {
+        compute(n,part_cur);
+        if (front_only && !part_window_out(pos,n,t,lr,sr,err)) return false;
+        pos+=n; return true;
+    }
+    bool forward_chunks(const int* t, int n, int lr, std::string& err, int snap, const FeedPlan* fp,
+                        int k0, int k1, int after, const std::vector<std::pair<int64_t,bool>>* inner) {
+        CHECK(fp && k0==0 && k1==(int)fp->ends.size());
+        if (front_only && !part_chunks_begin(*fp,true,k0,k1,t,n,lr,snap,after,inner,chunk,err)) return false;
+        Run run;
+        for (int k=0;k<k1;++k) {
+            const int count=fp->ends[k]-(k ? fp->ends[k-1] : 0);
+            run.p0.push_back(pos); run.T.push_back(count);
+            if (part_srv) CHECK(part_chunk_in(k,err));
+            compute(count,part_srv ? prx_hold[k%2].get() : nullptr);
+            if (front_only) CHECK(part_chunk_out(devs[0],0,c,run,k,0,err));
+            pos+=count;
+        }
+        return !front_only || part_chunks_end(n,true,err);
+    }
+    int sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
+        if (chain.stage==3) return fail_sample ? -1 : (int)pos+100;
+        CHECK(part_link());
+        return part_sample(t,tp,tk,mp,seed,counter);
+    }
+};
+
+void exercise() {
+    Stage a(0,true), b(15,true), c(30,false);
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    CHECK(a.part_hand_row()==92192);
+    std::string err;
+    a.part_mirror(part::kBegin,{});
+    a.part_mirror(part::kPin,{});
+    a.mark(true);
+    part::Writer pen; pen.put<int32_t>(42); pen.put<float>(1.1f); pen.put<float>(0); pen.put<float>(0);
+    a.part_mirror(part::kPenalties,pen);
+    part::Writer bias; bias.put<uint32_t>(1); bias.put<int32_t>(23); bias.put<float>(0.4f);
+    a.part_mirror(part::kBias,bias);
+    int t[16]={};
+    Stage::FeedPlan fp; fp.ends={4,8,12,15}; fp.n=15;
+    CHECK(a.forward_chunks(t,15,1,err,0,&fp,0,4,0,nullptr));
+    a.checkpoint(1);
+    CHECK(a.forward(t,1,1,err,0));
+    CHECK(a.sample(0,1,1,0,0,0)==116);
+    CHECK(a.part_restore_check(15,a.restore(15),15));
+    CHECK(a.sample(0,1,1,0,0,0)==115);
+    a.reset(); CHECK(a.forward(t,2,1,err,0)); CHECK(a.sample(0,1,1,0,0,0)==102);
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    CHECK(c.begins==1 && c.pins==1 && c.marks==1 && c.biases==1 && c.pen_n==42);
+    CHECK(c.pos==2 && b.pos==2 && b.part_tx_bytes>17*92192 && a.part_tx_bytes>17*92192);
+}
+void failure() {
+    Stage a(0,true), b(15,true), c(30,false);
+    c.fail_sample=true;
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    int t=0;
+    std::string err;
+    CHECK(a.forward(&t,1,1,err,0));
+    CHECK(a.sample(0,1,1,0,0,0)==-2);
+    tb.join(); tc.join();
+    CHECK(a.front_dead && b.front_dead && !a.part_link() && !b.part_link());
+    CHECK(!a.part_recover(1,true,err));
+    CHECK(a.part_hi==15 && b.part_hi==30);
+}
+} // namespace maya::ds4
+
+int main() {
+    using namespace maya::ds4;
+    setenv("MAYA_DS4_CHAIN","15,30",1);
+    std::string err;
+    for (auto s : {"15,15", "30,15", "15,40", "-2,1", "15,30x", "1", "0,2"})
+        CHECK(!part::Chain().configure(s,40,0,true,false,1,false,err));
+    CHECK(!part::Chain().configure("15,30",40,15,false,false,1,false,err));
+    CHECK(!part::Chain().configure("15,30",40,15,true,true,1,false,err));
+    CHECK(!part::Chain().configure("15,30",40,15,true,false,2,false,err));
+    CHECK(!part::Chain().configure(nullptr,40,15,true,false,1,false,err));
+    CHECK(part::Chain().configure(nullptr,40,15,false,true,1,false,err));
+    exercise();
+    failure();
+    Stage bad(15,true,"15,29"), tail(30,false);
+    auto worker=tail.serve_one(); CHECK(!bad.link(tail)); worker.join();
+    std::puts("ds4_chain_test: OK");
+}

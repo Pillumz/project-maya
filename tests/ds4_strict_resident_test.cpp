@@ -66,7 +66,7 @@ int main() {
             CHECK(why.find(x.why_has) != std::string::npos);
         }
     }
-    {   // no CPU-lane experts at all (every one in VRAM or the helper's pool): ok, the pinning not required
+    {   // no CPU-lane experts at all (every one in VRAM): ok, the pinning not required
         d::StrictResidentTiers t;   // cpu = copied = 0
         d::StrictResidentChunks ch;
         const d::StrictResidentResult r = d::strict_resident_check(t, ch);

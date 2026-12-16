@@ -4395,6 +4395,11 @@ int main(int argc, char** argv) {
 #endif
     }
     o.vision_only = !enc_rgb.empty();
+    const char* chain = std::getenv("MAYA_DS4_CHAIN");
+    if (chain && *chain && o.part_from > 0 && !part_port) {
+        std::fprintf(stderr, "maya-ds4: a chain stage with --part-from needs --part-serve\n");
+        return 2;
+    }
     if (part_port > 0 && o.part_from <= 0) {
         std::fprintf(stderr, "maya-ds4: --part-serve needs --part-from <the first layer it runs>\n");
         return 2;

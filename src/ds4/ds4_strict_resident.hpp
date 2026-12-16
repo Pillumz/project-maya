@@ -6,8 +6,7 @@
 // DS4_STORE_GB), no copy swap (MAYA_DS4_COPY_SWAP / DS4_COPY_SWAP), no RAM tier (MAYA_DS4_RAM_TIER - it leaves the
 // rest of the CPU lane on the SSD) and pinning on (DS4_COPY_PIN not 0).  After the load's pinning (cp_pin, in the
 // cp_pin_last order or not) the state is verified: every CPU-lane expert has its local copy and every chunk holding
-// those copies is pinned.  A run no expert of which lands on the CPU lane (all in VRAM or the helper GPU's pool)
-// has nothing to pin and passes without the pinning.
+// those copies is pinned.  An all-VRAM run needs no host copies. The caller rejects helper GPU ownership.
 //
 // The rules below are the pure decisions - ds4_model.cu reads the environment and the options, fills the counts and
 // the chunk states in, and reports what they return - so tests/ds4_strict_resident_test.cpp runs them without a
@@ -80,7 +79,7 @@ inline bool strict_resident_config_ok(const StrictResidentConfig& c, std::string
 /// (their bytes summed), and per chunk of the copies' arena whether it holds a copy and whether it is pinned
 /// for CUDA.
 struct StrictResidentTiers {
-    size_t cpu = 0;           ///< the CPU lane's experts: in neither VRAM nor the helper GPU's pool
+    size_t cpu = 0;           ///< local experts outside VRAM
     double cpu_bytes = 0;
     size_t copied = 0;        ///< of them the ones with a local RAM copy
     double copied_bytes = 0;

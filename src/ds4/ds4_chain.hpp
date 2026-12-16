@@ -1,0 +1,61 @@
+// Optional three-stage variant of the DS4 pool. One independent TCP link per boundary.
+#pragma once
+
+#include "ds4_part_net.hpp"
+
+namespace maya::ds4::part {
+
+struct Chain {
+    int first = 0, second = 0, stage = 0;   // stages 1..3; 0 preserves the original two-peer protocol
+    bool enabled() const { return stage != 0; }
+    bool relay() const { return stage == 2; }
+    int end(int nl) const { return stage == 1 ? first : relay() ? second : nl; }
+
+    bool configure(const char* cuts, int nl, int from, bool outgoing, bool dspark, int seqs,
+                   bool mixed_front, std::string& err) {
+        if (!cuts || !*cuts) {
+            if (!from || !outgoing) return true;
+            err = "--part-from with --remote-part requires MAYA_DS4_CHAIN=K1,K2";
+            return false;
+        }
+        auto number = [&cuts]() {
+            int x = 0;
+            while (*cuts >= '0' && *cuts <= '9' && x < 1000) x = 10*x + (*cuts++ - '0');
+            return x;
+        };
+        first = number();
+        if (*cuts == ',') { ++cuts; second = number(); }
+        if (*cuts || first <= 0 || first >= second || second >= nl) {
+            err = "MAYA_DS4_CHAIN expects two increasing layer numbers inside the trunk, e.g. 15,30";
+            return false;
+        }
+        if (dspark || seqs != 1 || mixed_front) {
+            err = "MAYA_DS4_CHAIN needs --dspark none, --parallel 1 and no MAYA_MIXED_FRONT";
+            return false;
+        }
+        if (from == 0 && outgoing) stage = 1;
+        else if (from == first && outgoing) stage = 2;
+        else if (from == second && !outgoing) stage = 3;
+        else {
+            err = "MAYA_DS4_CHAIN disagrees with --part-from or --remote-part";
+            return false;
+        }
+        return true;
+    }
+
+    // Extend both hello and acknowledgement. A v1 server may ignore trailing fields;
+    // require a positive acknowledgement before submitting any tokens to it.
+    void write(Writer& w) const {
+        if (!enabled()) return;
+        w.put<int32_t>(first);
+        w.put<int32_t>(second);
+        w.put<int32_t>(stage);
+    }
+    bool matches(Reader& r, int direction) const {
+        if (!enabled()) return true;
+        const int a = r.get<int32_t>(), b = r.get<int32_t>(), peer = r.get<int32_t>();
+        return !r.bad && a == first && b == second && peer == stage + direction;
+    }
+};
+
+}  // namespace maya::ds4::part

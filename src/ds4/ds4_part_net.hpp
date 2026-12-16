@@ -46,6 +46,7 @@ public:
     bool connect(const std::string& host, int port, int timeout_ms, std::string& err);
     // the part server: listen on port, then accept() one front at a time
     bool listen(int port, std::string& err);
+    int listen_port() const;   // actual local port, including an ephemeral one for loopback tests
     bool accept(std::string& err);
     void close();
     bool ok() const { return fd_ >= 0; }

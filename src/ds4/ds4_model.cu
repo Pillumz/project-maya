@@ -39,6 +39,7 @@
 #include "ds4_multi_attn.hpp"
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
+#include "ds4_chain.hpp"
 #include "ds4_pcie.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
@@ -2925,6 +2926,7 @@ struct Model::Impl {
     // the lent prompt room (Chunk::borrow): by default on one GPU, and on several where the CPU lane holds most of the
     // experts and each layer sits on one GPU (auto_borrow, set by the chunk rule in load); DS4_BORROW=1/0 forces it
     bool borrow_wanted() const {
+        if (strict_resident()) return false;   // prompt scratch must never displace VRAM experts
         const char* v = std::getenv("DS4_BORROW");
         return v != nullptr ? std::atoi(v) != 0 : devs.size() == 1 || auto_borrow;
     }
@@ -2944,6 +2946,7 @@ struct Model::Impl {
                recent_n > 0;
     }
     static bool tp_borrow_on() {
+        if (strict_resident()) return false;
         const auto on = [](const char* v) { return v != nullptr && std::atoi(v) != 0; };
         return on(ds4_env("DS4_TP_BORROW")) && on(std::getenv("DS4_FLOW_TP"));
     }
@@ -4032,6 +4035,16 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
+        if (!chain.configure(std::getenv("MAYA_DS4_CHAIN"), g.nl, part_lo, !o.remote_part.empty(), o.dspark,
+                             o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err)) return false;
+        if (chain.enabled()) {
+            part_hi = chain.end(g.nl);
+            front_only = part_hi < g.nl;   // neither front nor relay owns a fallback copy
+            if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS"))
+                part_timeout_ms = std::max(1000, std::min(3600000, std::atoi(v)));
+            std::fprintf(stderr, "ds4 chain: stage %d/3, layers [%d,%d), TCP, no fallback\n",
+                         chain.stage, part_lo, part_hi);
+        }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
             return false;
@@ -5846,10 +5859,11 @@ struct Model::Impl {
             const size_t c = o.remote_part.rfind(':');
             part_host = o.remote_part.substr(0, c);
             part_port = c == std::string::npos ? 8092 : std::atoi(o.remote_part.c_str() + c + 1);
-            if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
+            if (!chain.enabled())
+                if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
             std::string e;
             bool linked = part_connect(e);
-            if (!linked && front_only) {
+            if (!linked && front_only && !chain.enabled()) {
                 // (MAYA_MIXED_FRONT: both engines start together - the part may still be loading its layers; waited
                 //  for up to MAYA_MIXED_WAIT_S seconds, 900 by default)
                 const char* ws = std::getenv("MAYA_MIXED_WAIT_S");
@@ -5866,7 +5880,7 @@ struct Model::Impl {
             }
             if (!linked) {
                 if (front_only) {
-                    err = "MAYA_MIXED_FRONT: " + e;
+                    err = (chain.enabled() ? "MAYA_DS4_CHAIN: " : "MAYA_MIXED_FRONT: ") + e;
                     return false;
                 }
                 std::fprintf(stderr, "ds4 pool: %s - every layer runs here\n", e.c_str());
@@ -9669,21 +9683,28 @@ struct Model::Impl {
             err = "MAYA_DS4_STRICT_RESIDENT: " + why;
             return false;
         }
-        std::fprintf(stderr, "ds4: strict resident (MAYA_DS4_STRICT_RESIDENT=1): every CPU-lane expert copied into RAM "
-                             "and its chunks CUDA-pinned, nothing read from the SSD at run time (DS4_REQUIRE_ALL_RAM=1, "
-                             "--mmap-experts off, --no-expert-cache, no RAM store, no copy swap, no RAM tier)\n");
+        std::fprintf(stderr, "ds4: strict resident: require pinned copies, no VRAM lending to prompts\n");
         return true;
     }
     // After the load's pinning (cp_pin, in either order): every CPU-lane expert has its local copy and every chunk
-    // holding those copies is pinned for CUDA.  A run no expert of which lands on the CPU lane (all in VRAM or the
-    // helper GPU's pool) has nothing to pin and passes without it.
+    // holding those copies is pinned for CUDA. An all-VRAM run needs no copies.
     bool strict_resident_verify(std::string& err) {
         if (!strict_resident()) return true;
         StrictResidentTiers t;
+        for (const auto& c : chunks) {
+            if (c && c->borrow) {
+                err = "strict resident: expert lending remains enabled";
+                return false;
+            }
+        }
         for (const Layer& l : L) {
             if (away(l.il)) continue;   // (the pool: the other side's layers - never copied here)
             for (int e = 0; e < l.n_exp; ++e) {
-                if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) continue;   // (VRAM's / the helper's)
+                if (l.slot[(size_t) e] >= 0) continue;
+                if (helper_owned(l, e)) {
+                    err = "strict resident: helper GPU ownership is unsupported";
+                    return false;
+                }
                 ++t.cpu;
                 t.cpu_bytes += (double) l.blob;
                 if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
@@ -9700,14 +9721,24 @@ struct Model::Impl {
             if (away(l.il)) continue;
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.ram.empty() || l.ram[(size_t) e] < 0) continue;
-                const std::array<uint8_t*, kMaxNH>& parts = ram_part[(size_t) l.ram[(size_t) e]];
-                for (int X = 0; X < NH; ++X)
-                    for (size_t c = 0; c < ram_chunks.size(); ++c)   // (the chunk a slot's part lies in, as zc_pin)
-                        if (parts[(size_t) X] >= ram_chunks[c] &&
-                            parts[(size_t) X] < ram_chunks[c] + ram_chunk_bytes[c]) {
-                            ch.holds[c] = 1;
-                            break;
-                        }
+                const size_t slot = (size_t) l.ram[(size_t) e];
+                if (!copy_mode || slot >= ram_part.size() || NH < 1 || NH > kMaxNH) {
+                    err = "strict resident: invalid CPU expert slot";
+                    return false;
+                }
+                for (int x = 0; x < NH; ++x) {
+                    const uintptr_t p = (uintptr_t) ram_part[slot][(size_t) x];
+                    size_t c = 0;
+                    for (; c < ram_chunks.size(); ++c) {
+                        const uintptr_t base = (uintptr_t) ram_chunks[c];
+                        if (p >= base && p - base < ram_chunk_bytes[c]) break;
+                    }
+                    if (c == ram_chunks.size()) {
+                        err = "strict resident: expert part outside the copy arena";
+                        return false;
+                    }
+                    ch.holds[c] = 1;
+                }
             }
         }
         const StrictResidentResult r = strict_resident_check(t, ch);
@@ -9716,7 +9747,7 @@ struct Model::Impl {
             return false;
         }
         if (!r.need_pin) {
-            std::fprintf(stderr, "ds4: strict resident: every routed expert is in VRAM or the helper's pool - no "
+            std::fprintf(stderr, "ds4: strict resident: every local routed expert is in VRAM - no "
                                  "CPU-lane copies, no pinning required\n");
             return true;
         }
@@ -10250,7 +10281,7 @@ struct Model::Impl {
         gg::iq_cpu_iq1s_rows(false);
         double gb = 0;
         if (ln_zc && env_tri("DS4_STREAM_ZC") < 0) {   // (nothing pulls them: the RAM unlocked again)
-            if (!cp_dma) {   // (#920: pins the prompt path DMAs from stay, as on v1.1.27's path)
+            if (!cp_dma && !strict_resident()) {   // (#920: pins the prompt path DMAs from stay, as on v1.1.27's path)
                 for (size_t c = 0; c < zc_chunk.size() && c < ram_chunks.size(); ++c)
                     if (zc_chunk[c]) {
                         cudaHostUnregister(ram_chunks[c]);
@@ -23997,6 +24028,7 @@ struct Model::Impl {
         const bool ahead_next = whole != nullptr && !run_end && !part_srv;
         // (a front: the run's plan and tokens to the part before the devices start; each chunk's rows follow)
         const bool part_run = part_link();
+        const int64_t tx_start = part_tx_bytes;
         const double trc_go = now_ms();
         if (part_run && !part_chunks_begin(fp, whole != nullptr, k0, k1, tk, n, logits_rows, snap_slot, after, inner,
                                            per, err)) {
@@ -24076,6 +24108,10 @@ struct Model::Impl {
                 err = pe;
                 return false;
             }
+            if (chain.enabled() && part_trace())
+                std::fprintf(stderr, "ds4 chain: stage=%d op=prefill tokens=%d tx_bytes=%lld device_wall_ms=%.2f "
+                             "send_ms=%.2f downstream_drain_ms=%.2f\n", chain.stage, n,
+                             (long long) (part_tx_bytes - tx_start), trc_done - trc_go, ptx.send_ms, now_ms() - trc_done);
             if (part_trace())
                 std::fprintf(stderr, "ds4 pool: a run of %d tokens in %zu chunk(s): %.0f ms before its room was lent, %.0f ms "
                              "more before the layers started, this side's layers %.0f ms, the part's answer %.0f ms later "
@@ -24485,6 +24521,8 @@ struct Model::Impl {
             if (!forward_par(p0, T, err)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
         st.layer_ms += now_ms() - tl;
+        const int64_t tx_start = part_tx_bytes;
+        const double tx_ms = part_net_ms;
         if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
             part_failed = true;
             return false;
@@ -24498,6 +24536,10 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
+        if (chain.enabled() && part_trace())
+            std::fprintf(stderr, "ds4 chain: stage=%d op=window pos=%lld tokens=%d tx_bytes=%lld "
+                         "send_ms=%.3f wall_ms=%.3f\n", chain.stage, (long long) p0, T,
+                         (long long) (part_tx_bytes - tx_start), part_net_ms - tx_ms, now_ms() - tl);
         prof_collect(false);
         pos += T;
         st.tokens += T;
@@ -24664,6 +24706,7 @@ struct Model::Impl {
         graphs_ready = true;   // (latched: once looked at, the shape is the run's)
         graphs_on = false;
         const char* why = nullptr;
+        if (chain.enabled()) return false;   // the tail reads a different host frame on every step
         if (!graphs_env()) return false;   // (not even asked: silence)
         if (devs.size() != 1 && !par)
             why = "the serial split's hand-offs (events this stack's driver will not let a capture wait)";
@@ -28249,7 +28292,7 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
 }
 void Model::reset() {
     p_->reset();
-    if (p_->part_pending) {   // (an empty conversation: nothing to read again - the part's layers stay here)
+    if (p_->part_pending && !p_->front_only) {   // (an empty conversation: nothing to read again - the part's layers stay here)
         p_->part_pending = false;
         p_->part_hi = 1 << 30;
     }
