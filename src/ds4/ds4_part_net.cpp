@@ -254,7 +254,7 @@ bool Conn::send_frame(uint32_t op, const void* a, size_t na, const void* b, size
     return true;
 }
 
-bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
+bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out, uint64_t limit) {
     if (fd_ < 0) {
         err_ = "no link";
         return false;
@@ -264,7 +264,7 @@ bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
     uint64_t len = 0;
     std::memcpy(&op, h, 4);
     std::memcpy(&len, h + 8, 8);
-    if (len > ((uint64_t) 8 << 30)) {
+    if (len > limit || len > SIZE_MAX) {
         err_ = "a frame of " + std::to_string(len) + " bytes";
         close();
         return false;

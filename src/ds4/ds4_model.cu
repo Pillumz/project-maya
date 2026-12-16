@@ -19,6 +19,7 @@
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
+#include "ds4_engram_remote.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_embedding_f16.hpp"
 
@@ -5266,8 +5267,8 @@ struct Model::Impl {
             mk_split = true;
         }
 
-        // the embedding table, pinned on the host
-        {
+        // Only stage one embeds tokens. Other stages receive rows; the chain disables DSpark and multi-sequence runs.
+        if (!chain.enabled() || !part_srv) {
             const Tensor* t = pk.get("embed.weight");
             const size_t nv = (size_t) g.vocab * g.dim;
             const bool f16 = t != nullptr && t->dtype == "F16" && t->bytes == nv * 2;
@@ -5397,6 +5398,20 @@ struct Model::Impl {
                 eg_io.require_ram();
                 std::fprintf(stderr, "ds4: Engram RAM ONLY: %d complete tables (Q6_K/Q5_K/IQ4_NL/FP8), %.3f GB locked; reads use memcpy\n",
                              pk.eg_layers, (double) total / 1e9);
+            }
+            if (const char* v = std::getenv("MAYA_DS4_EG_REMOTE_PORT")) {
+                char* end = nullptr;
+                const long port = std::strtol(v, &end, 10);
+                const Tensor* t = pk.get("layers.14.engram.embed.weight");
+                if (port < 1 || port > 65535 || *end || !chain.relay() || part_lo != 14 || !pk.gguf ||
+                    eg_io.ram_only() || !t || t->dtype != "Q5_K" || pk.eg_hd != 256) {
+                    err = "remote Engram needs a DS4 chain relay starting at layer 14 and Q5_K rows of 256";
+                    return false;
+                }
+                eg_io.remote_rows = [port, t](EgBatch& b, int first, int last) {
+                    return remote_eg_rows((int) port, t->file, t->off, t->bytes, 176, b, first, last);
+                };
+                std::fprintf(stderr, "ds4 chain: layer 14 Engram via 127.0.0.1:%ld, no local reads\n", port);
             }
             eg_io.start(paths, nth, eg_direct);
             for (int li = 0; li < pk.eg_layers; ++li) {
@@ -12405,6 +12420,7 @@ struct Model::Impl {
         for (int li = 0; li < nl; ++li) {
             a->b.emplace_back(new EgBatch());
             EgBatch& b = *a->b.back();
+            if (chain.enabled() && away(g.eg_layers[(size_t) li])) continue;
             eg_issue(p0, T, li, a->rows.data() + (size_t) li * T * per, b, false, false, false, nullptr, a->cts.data(),
                      c0);
             a->lookups += b.lookups;
@@ -24504,8 +24520,9 @@ struct Model::Impl {
         }
         st.engram_ms += now_ms() - te;
         const int D = g.dim;
-        for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
-            std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
+        if (!chain.enabled() || !part_srv)
+            for (int t = 0; t < T; ++t)
+                std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)

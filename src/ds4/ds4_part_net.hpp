@@ -55,7 +55,7 @@ public:
     bool send_frame(uint32_t op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0,
                     const void* c = nullptr, size_t nc = 0);
     // a frame's header, then its payload into `out` (resized)
-    bool recv_frame(uint32_t& op, std::vector<uint8_t>& out);
+    bool recv_frame(uint32_t& op, std::vector<uint8_t>& out, uint64_t limit = (uint64_t) 8 << 30);
     std::string last_error() const { return err_; }
     std::string peer() const { return peer_; }
 

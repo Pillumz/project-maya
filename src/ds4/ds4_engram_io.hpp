@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -193,6 +195,8 @@ public:
 #endif
     }
     void require_ram() { ram_only_ = true; }
+    // Set before start(). All reads of this stage must go to the same provider.
+    std::function<bool(EgBatch&, int, int)> remote_rows;
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
         paths_ = paths;
@@ -224,7 +228,8 @@ public:
         const int n = (int) b.reads.size();
         if (n == 0) return;
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
-        const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
+        const int step = remote_rows ? std::min(512, std::max(32, n / (int) th_.size()))
+                                     : std::max(1, std::min(32, n / (int) (th_.size() * 4)));
         int jobs = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -244,7 +249,7 @@ public:
     void submit_zones(EgBatch& b, size_t zone) {
         constexpr uint64_t align = 512, max_zone = 64ull << 20;
         zone = std::min<size_t>(zone, (size_t) max_zone);
-        if (ram_only_ || zone == 0 || b.reads.size() < 4096) {
+        if (remote_rows || ram_only_ || zone == 0 || b.reads.size() < 4096) {
             submit(b);
             return;
         }
@@ -441,7 +446,16 @@ private:
             }
             EgBatch& b = *job.b;
             int done = 0;
-            if (job.zone) {
+            if (remote_rows) {
+                // Local fallback and zero-filled rows would silently invalidate a strict run.
+                if (job.zone || !remote_rows(b, job.i0, job.i1)) {
+                    std::fprintf(stderr, "ds4: remote Engram read failed; stopping this stage\n");
+                    std::fflush(stderr);
+                    std::_Exit(4);
+                }
+                std::fill(b.ok.begin() + job.i0, b.ok.begin() + job.i1, 1);
+                done = job.i1 - job.i0;
+            } else if (job.zone) {
                 read_zone(fds, ufds, buf, b, job);
                 done = (int) job.rows.size();
             } else {

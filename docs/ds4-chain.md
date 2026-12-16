@@ -29,13 +29,19 @@ The relay owns independent upstream and downstream links. A failed downstream li
 
 Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The placement algorithm still needs a measured routing profile and a reproducibility check. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
 
+## Moving layer 14 to the relay
+
+If the front is short of host memory, try `MAYA_DS4_CHAIN=14,29` on all three hosts, with `--part-from 14` on the relay and `--part-from 29` on the tail. This assigns layer 14 to the relay. To keep its random SSD reads on the front, run `python3 tools/ds4/serve_engram.py --pack /path/to/front/pack --port 28394` there, then forward a separate port from the relay with `ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:28394:127.0.0.1:28394 relay` from the front. Verify the reverse listener is loopback-only and set `MAYA_DS4_EG_REMOTE_PORT=28394` **on the relay only**. Start with `DS4_ENGRAM_THREADS=8` there. Do not enable `DS4_ENGRAM_RAM`.
+
+The experimental reader supports the 1214 Q5_K layer-14 table with 256 values per row. Each reader has one connection and requests up to 512 noncontiguous rows by absolute shard offset. The server confines reads to aligned 176-byte rows inside this table. The protocol assumes the same verified files, little-endian hosts, private loopback and trusted local users. A failed remote read ends the relay. Record traffic on both SSH tunnels when comparing the splits.
+
 ## Regression and updates
 
 In a build configured with `MAYA_BUILD_TESTS=ON`:
 
 ```sh
-cmake --build "$build" --target ds4_pool_test ds4_chain_test ds4_strict_resident_test
-ctest --test-dir "$build" -R '^ds4_(pool|chain|strict_resident)_test$' --output-on-failure
+cmake --build "$build" --target ds4_pool_test ds4_chain_test ds4_strict_resident_test ds4_engram_reader_test ds4_engram_remote_test
+ctest --test-dir "$build" -R '^ds4_(pool|chain|strict_resident|engram_reader|engram_remote)_test$' --output-on-failure
 python3 tools/check_hip_compat.py
 ```
 
