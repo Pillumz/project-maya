@@ -7820,7 +7820,8 @@ struct Model::Impl {
             if (nm > 1) d.tp_w += (d.weights - w0) / (size_t) nm * (size_t) (nm - 1);
             d.weights += sp;
           }
-        if (d.grp == devs[(size_t) head_dev].grp && !rh_only()) {   // the head: each member of its group a share of the columns
+        // Only the tail evaluates logits. Leave room for resident experts on the other chain stages.
+        if (d.grp == devs[(size_t) head_dev].grp && !rh_only() && !(chain.enabled() && front_only)) {
             const int hn = head_nm();
             if (!mat(d, "head", d.head, err, acct, d.mi, hn, true) || !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
                 return false;

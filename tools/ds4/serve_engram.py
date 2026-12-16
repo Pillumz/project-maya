@@ -59,7 +59,8 @@ class Handler(socketserver.StreamRequestHandler):
         except (OSError, struct.error):
             return
         finally:
-            print('Engram connection: batches', jobs, 'rows', rows, 'bytes', rows * ROW, flush=True)
+            with server.log_lock:
+                print(f'Engram connection: batches {jobs} rows {rows} bytes {rows * ROW}', flush=True)
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -73,6 +74,7 @@ class Server(socketserver.ThreadingTCPServer):
         self.fd = os.open(path, os.O_RDONLY)
         os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
         self.capacity = threading.BoundedSemaphore(24)
+        self.log_lock = threading.Lock()
 
     def process_request(self, request, address):
         if self.capacity.acquire(blocking=False):
