@@ -137,13 +137,22 @@ static bool part_skip_dense() {
 }
 bool part_link() const { return pc != nullptr && pc->ok() && part_hi < g.nl; }
 size_t part_hand_row() const { return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+bool part_src_used_from(int index, int from) const {
+    for (int il = from; il < g.nl; ++il)
+        if (L[(size_t) il].src == index || L[(size_t) il].ik_src == index) return true;
+    return false;
+}
+// For a one-device stage keep local producers and every earlier source that still crosses its input link.
+// This includes a source read only by a later stage: the relay must store and forward those rows too.
+bool part_keep_source(int index) const {
+    const int layer = srcs[(size_t) index].layer;
+    return !chain.enabled() || (layer < part_hi && (layer >= part_lo || part_src_used_from(index, part_lo)));
+}
 void part_src_list(int K) {
     part_srcs.clear();
     for (size_t s = 0; s < srcs.size(); ++s) {
         if (srcs[s].layer >= K) continue;
-        bool used = false;
-        for (int il = K; il < g.nl; ++il) used = used || L[(size_t) il].src == (int) s || L[(size_t) il].ik_src == (int) s;
-        if (used) part_srcs.push_back({(int) s});
+        if (part_src_used_from((int) s, K)) part_srcs.push_back({(int) s});
     }
 }
 // a run's / window's rows of the sources: g_first, ng of source s for positions [p0, p0 + T)

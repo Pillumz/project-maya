@@ -207,6 +207,16 @@ int main() {
     CHECK(!part::Chain().configure("15,30",40,15,true,false,2,false,err));
     CHECK(!part::Chain().configure(nullptr,40,15,true,false,1,false,err));
     CHECK(part::Chain().configure(nullptr,40,15,false,true,1,false,err));
+    {
+        Stage front(0,true,"14,29"), relay(14,true,"14,29"), tail(29,false,"14,29");
+        for (int j=0; j<4; ++j) {
+            CHECK(front.part_keep_source(j)==(j<2));
+            CHECK(relay.part_keep_source(j)==(j>=2));
+            CHECK(tail.part_keep_source(j)==(j==3));
+        }
+        relay.L[35].ik_src=1; // a source read only after both cuts
+        CHECK(relay.part_keep_source(1));
+    }
     exercise();
     failure();
     Stage bad(15,true,"15,29"), tail(30,false);

@@ -5025,6 +5025,14 @@ struct Model::Impl {
                 }
             }
 
+        if (chain.enabled() && devs.size() == 1) {
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                if (part_keep_source((int) j)) continue;
+                srcs[j].ckv[0] = nullptr;
+                srcs[j].ik[0] = nullptr;
+            }
+        }
+
         // per device: the scratch, the caches, the dense weights
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
@@ -11497,7 +11505,11 @@ struct Model::Impl {
     // prompt; the marks travel with the slot so it can).
     static constexpr uint64_t kSlotMagic = 0x32544f4c53345344ull;   // "DS4SLOT2" (little endian)
 
-    int64_t src_rows(const Src& s) const { return pos / std::max(1, s.ratio); }
+    int64_t src_rows_at(const Src& s, int64_t at) const {
+        if (chain.enabled() && devs.size() == 1 && !s.ckv[0] && !s.ik[0]) return 0;
+        return at / std::max(1, s.ratio);
+    }
+    int64_t src_rows(const Src& s) const { return src_rows_at(s, pos); }
 
     // the slot's bytes: the header, the tokens, the pictures' marks, every layer's ring and partial group, every
     // source's rows, the end
@@ -11767,7 +11779,7 @@ struct Model::Impl {
             }
             std::memcpy(&rows, data + off, 8);
             off += 8;
-            if (rows != (uint64_t) (n_pos / std::max(1, s.ratio))) {
+            if (rows != (uint64_t) src_rows_at(s, n_pos)) {
                 err = "source layer " + std::to_string(s.layer) + "'s rows are not this conversation's";
                 return false;
             }
