@@ -1,6 +1,6 @@
 # Experimental DS4 three-host inference
 
-The `ds4-lan` fork starts at mw00/project-maya `f8cbd3e0` (1.2.19). The Linux loopback test uses synthetic tensors. Real GPU equivalence, memory fit, disk traffic and throughput still require validation. Leave `MAYA_DS4_CHAIN` and `MAYA_DS4_STRICT_RESIDENT` unset for the normal pool.
+The `ds4-lan` fork starts at mw00/project-maya `f8cbd3e0` (1.2.19). The Linux loopback test uses synthetic tensors. A 14/15/11 split with the 1214 UD-Q2_K_XL pack ran retrieval, prefix reuse and tool calls on three CUDA devices. Reference logits and the cause of every physical read remain to be checked. Leave `MAYA_DS4_CHAIN` and `MAYA_DS4_STRICT_RESIDENT` unset for the normal pool.
 
 ## Launch contract
 
@@ -27,7 +27,22 @@ Add `--threads on --parallel 1 --dspark none --vision off --mmap-experts off --s
 
 The relay owns independent upstream and downstream links. A failed downstream link requires restarting the affected chain and replaying the input. A partial stage cannot take over missing layers. TCP is required even for the loopback test. Chain mode disables CUDA graph replay.
 
-Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The placement algorithm still needs a measured routing profile and a reproducibility check. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
+Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The default planner uses the routing profile and the available memory at startup. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
+
+## Replaying a placement
+
+With strict residency, chain mode and `--verbose`, capture the actual local ID masks separately for each stage after a successful run:
+
+```sh
+awk '/^ds4 placement: / {print $3, $4}' engine.log > stage.plan
+export MAYA_DS4_PLACEMENT="$PWD/stage.plan"
+```
+
+Each line holds a zero-based layer number and one letter per expert ID in ascending order: G for GPU, R for pinned host RAM. Include every local layer in order and no other rows. Keep the same verified model and profile. The profile still controls ordering within a tier. This option requires one GPU per stage, one layout per layer and uniform expert counts. A malformed plan, insufficient GPU budget or changed assignment fails startup. Retain a memory margin when capturing the plan. Unset the variable to run the planner again.
+
+With a separate local `--profile-out FILE` and `--profile-readonly` on each stage, the part servers snapshot their cumulative route counts at the next request boundary. Send one more request before collecting the files. Keep only each stage's own layer range when merging counts.
+
+The front owns token embeddings, the tail owns the output projection, and a single-GPU stage keeps the compressed KV sources it produces, uses or forwards. Rebuild all stages together; discard persisted KV snapshots from other splits or builds.
 
 ## Moving layer 14 to the relay
 

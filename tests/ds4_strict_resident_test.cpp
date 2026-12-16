@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <sstream>
 
 namespace d = maya::ds4;
 
@@ -28,6 +29,17 @@ static d::StrictResidentConfig good() {
 }
 
 int main() {
+    {
+        std::vector<std::string> masks;
+        std::istringstream ok("14 GRRG\n15 RGGG\n");
+        CHECK(d::read_placement(ok, 14, 16, 4, masks));
+        CHECK(masks.size() == 16 && masks[14] == "GRRG" && masks[15] == "RGGG");
+        for (const char* bad : {"", "14 GRRG\n", "15 RGGG\n14 GRRG\n", "14 GRRG\n14 RGGG\n",
+                                "14 GRR?\n15 RGGG\n", "14 GRG\n15 RGGG\n", "14 GRRG\n15 RGGG\n16 GRGG\n"}) {
+            std::istringstream in(bad);
+            CHECK(!d::read_placement(in, 14, 16, 4, masks));
+        }
+    }
     {   // the switch itself: unset / empty off, else its value != 0
         CHECK(!d::strict_resident_on(nullptr));
         CHECK(!d::strict_resident_on(""));

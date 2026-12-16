@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <istream>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,24 @@ namespace maya::ds4 {
 /// Whether MAYA_DS4_STRICT_RESIDENT is on: set, non-empty and non-zero.
 inline bool strict_resident_on(const char* v) {
     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+// A stage-local placement record: one row per layer in ascending order. The column is the expert ID.
+// Require the full range and reject trailing records, including a plan from a stage with a different cut.
+inline bool read_placement(std::istream& in, int lo, int hi, int experts, std::vector<std::string>& masks) {
+    if (lo < 0 || hi <= lo || experts <= 0) return false;
+    std::vector<std::string> parsed((size_t) hi);
+    for (int il = lo; il < hi; ++il) {
+        std::string row;
+        const std::string prefix = std::to_string(il) + " ";
+        if (!std::getline(in, row) || row.size() != prefix.size() + (size_t) experts ||
+            row.compare(0, prefix.size(), prefix) != 0 || row.find_first_not_of("GR", prefix.size()) != std::string::npos)
+            return false;
+        parsed[(size_t) il] = row.substr(prefix.size());
+    }
+    if (in.peek() != std::istream::traits_type::eof() || in.bad()) return false;
+    masks.swap(parsed);
+    return true;
 }
 
 /// The start-up settings strict residency requires (ds4_model.cu fills them from the environment and the options).

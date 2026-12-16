@@ -2226,6 +2226,8 @@ struct Model::Impl {
     // the last answer left in it
     void begin_request() {
         store_drain();
+        // A part server bypasses the HTTP request loop's profile save. Snapshot completed requests only.
+        if (part_srv && chain.enabled() && !o.profile_out.empty()) save_profile();
         late_check(false);   // (#1026: what the requests before allocated after the plan - their restore points ...)
         if (!disk_skip_auto) return;
         SkipAuto& a = sk_auto;
@@ -8342,7 +8344,23 @@ struct Model::Impl {
         }
     }
 
+    std::vector<std::string> fixed_placement;
     bool place_experts(std::string& err) {
+        fixed_placement.clear();
+        if (const char* path = std::getenv("MAYA_DS4_PLACEMENT")) {
+            if (!strict_resident() || !chain.enabled() || devs.size() != 1 || groups.size() != 1 ||
+                std::any_of(L.begin(), L.end(), [&](const Layer& l) {
+                    return l.mtp || l.n_cls != 1 || l.n_exp != g.n_exp || l.nm != 1;
+                })) {
+                err = "MAYA_DS4_PLACEMENT requires a strict, single-GPU chain stage with uniform expert counts";
+                return false;
+            }
+            std::ifstream in(path);
+            if (!read_placement(in, part_lo, part_hi, g.n_exp, fixed_placement)) {
+                err = "MAYA_DS4_PLACEMENT: missing or malformed stage placement";
+                return false;
+            }
+        }
         // a mixed-precision quant (layers with experts in several layouts): every expert of those layers
         // in VRAM, in its class's arena - one GPU, no lending of the experts' room (the prompt path keeps its own)
         bool mixed = false;
@@ -8622,7 +8640,20 @@ struct Model::Impl {
                                          "a layer) is over its %.2f GB for experts: placed as at 1\n",
                                  gi, recent_n, budget / 1e9);
             }
-            if (fitted) {
+            if (!fixed_placement.empty()) {
+                double used = 0;
+                for (Layer& l : L) {
+                    l.n_vram = 0;
+                    if (away(l.il)) continue;
+                    const auto& mask = fixed_placement[(size_t) l.il];
+                    l.n_vram = (int) std::count(mask.begin(), mask.end(), 'G');
+                    used += ucount(l) * l.n_vram;
+                }
+                if (used > budget) {
+                    err = "MAYA_DS4_PLACEMENT: GPU experts exceed the available slot budget";
+                    return false;
+                }
+            } else if (fitted) {
                 // (placed above)
             } else if (seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr) {
                 // by the profile: the room to the experts that take the largest share of their layer's routes a byte
@@ -8868,6 +8899,10 @@ struct Model::Impl {
             std::iota(order.begin(), order.end(), 0);
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+            if (!fixed_placement.empty() && !away(l.il)) {
+                const auto& mask = fixed_placement[(size_t) l.il];
+                std::stable_partition(order.begin(), order.end(), [&](int e) { return mask[(size_t) e] == 'G'; });
+            }
             l.slot.assign((size_t) l.n_exp, -1);
             l.host.assign((size_t) l.n_exp, nullptr);
             if (l.n_cls > 1) {   // every expert in VRAM, slot e = expert e, class c's experts in its own arena
@@ -9769,6 +9804,18 @@ struct Model::Impl {
         if (!r.ok) {
             err = "MAYA_DS4_STRICT_RESIDENT: " + r.why;
             return false;
+        }
+        if (chain.enabled()) {
+            for (const Layer& l : L) {
+                if (away(l.il)) continue;
+                std::string mask;
+                for (int e = 0; e < l.n_exp; ++e) mask += l.slot[(size_t) e] >= 0 ? 'G' : 'R';
+                if (!fixed_placement.empty() && mask != fixed_placement[(size_t) l.il]) {
+                    err = "MAYA_DS4_PLACEMENT: actual placement differs at layer " + std::to_string(l.il);
+                    return false;
+                }
+                if (o.verbose) std::fprintf(stderr, "ds4 placement: %d %s\n", l.il, mask.c_str());
+            }
         }
         if (!r.need_pin) {
             std::fprintf(stderr, "ds4: strict resident: every local routed expert is in VRAM - no "
