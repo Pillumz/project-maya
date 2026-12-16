@@ -1,0 +1,149 @@
+// src/ds4/ds4_strict_resident.hpp - MAYA_DS4_STRICT_RESIDENT=1: strict fixed expert residency for a DS4 GGUF.
+//
+// The CPU lane's experts all copied into RAM at the load and their chunks CUDA-pinned, so nothing a routed expert
+// needs is read from the SSD at run time.  It builds on DS4_REQUIRE_ALL_RAM=1 (ds4_model.cu's strict_ram: every CPU
+// expert copied, no disk fallback) and requires --mmap-experts off, --no-expert-cache, no RAM store (--ssd-cache /
+// DS4_STORE_GB), no copy swap (MAYA_DS4_COPY_SWAP / DS4_COPY_SWAP), no RAM tier (MAYA_DS4_RAM_TIER - it leaves the
+// rest of the CPU lane on the SSD) and pinning on (DS4_COPY_PIN not 0).  After the load's pinning (cp_pin, in the
+// cp_pin_last order or not) the state is verified: every CPU-lane expert has its local copy and every chunk holding
+// those copies is pinned.  A run no expert of which lands on the CPU lane (all in VRAM or the helper GPU's pool)
+// has nothing to pin and passes without the pinning.
+//
+// The rules below are the pure decisions - ds4_model.cu reads the environment and the options, fills the counts and
+// the chunk states in, and reports what they return - so tests/ds4_strict_resident_test.cpp runs them without a
+// GPU or a model.
+#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace maya::ds4 {
+
+/// Whether MAYA_DS4_STRICT_RESIDENT is on: set, non-empty and non-zero.
+inline bool strict_resident_on(const char* v) {
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+/// The start-up settings strict residency requires (ds4_model.cu fills them from the environment and the options).
+struct StrictResidentConfig {
+    bool gguf = false;            ///< a GGUF pack (the only kind the option covers)
+    bool require_all_ram = false; ///< DS4_REQUIRE_ALL_RAM=1
+    int mmap_experts = -1;        ///< 0: --mmap-experts off
+    bool expert_cache = true;     ///< false: --no-expert-cache
+    bool ssd_store = false;       ///< the RAM store is on (--ssd-cache or DS4_STORE_GB)
+    bool copy_swap = false;       ///< the copy swap is on (MAYA_DS4_COPY_SWAP / DS4_COPY_SWAP)
+    bool ram_tier = false;        ///< the RAM tier is on (MAYA_DS4_RAM_TIER): the rest of the lane stays on the SSD
+    bool copy_pin_off = false;    ///< DS4_COPY_PIN=0: the copies are not pinned
+};
+
+/// Whether the settings meet every requirement; `why` names the first one they do not when they do not.
+inline bool strict_resident_config_ok(const StrictResidentConfig& c, std::string& why) {
+    if (!c.gguf) {
+        why = "GGUF packs only";
+        return false;
+    }
+    if (!c.require_all_ram) {
+        why = "requires DS4_REQUIRE_ALL_RAM=1";
+        return false;
+    }
+    if (c.mmap_experts != 0) {
+        why = "requires --mmap-experts off";
+        return false;
+    }
+    if (c.expert_cache) {
+        why = "requires --no-expert-cache (the expert cache swaps experts between VRAM and the CPU lane)";
+        return false;
+    }
+    if (c.ssd_store) {
+        why = "requires the RAM store off (--ssd-cache off and no DS4_STORE_GB)";
+        return false;
+    }
+    if (c.copy_swap) {
+        why = "requires the copy swap off (MAYA_DS4_COPY_SWAP / DS4_COPY_SWAP unset or 0)";
+        return false;
+    }
+    if (c.ram_tier) {
+        why = "requires the RAM tier off (MAYA_DS4_RAM_TIER unset or 0)";
+        return false;
+    }
+    if (c.copy_pin_off) {
+        why = "requires the copies pinned (DS4_COPY_PIN=0 disables pinning)";
+        return false;
+    }
+    return true;
+}
+
+/// The loaded state: how many of the CPU lane's experts there are and how many of them have their local copy
+/// (their bytes summed), and per chunk of the copies' arena whether it holds a copy and whether it is pinned
+/// for CUDA.
+struct StrictResidentTiers {
+    size_t cpu = 0;           ///< the CPU lane's experts: in neither VRAM nor the helper GPU's pool
+    double cpu_bytes = 0;
+    size_t copied = 0;        ///< of them the ones with a local RAM copy
+    double copied_bytes = 0;
+};
+
+struct StrictResidentChunks {
+    std::vector<char> holds;      ///< chunk -> it holds at least one copy
+    std::vector<char> pinned;     ///< chunk -> pinned for CUDA (the engine's zc_chunk)
+    std::vector<size_t> bytes;    ///< chunk -> its bytes (ram_chunk_bytes)
+};
+
+struct StrictResidentResult {
+    bool ok = false;
+    bool need_pin = false;  ///< false: no CPU-lane expert at all - the pinning is not required
+    std::string why;        ///< what failed (empty when ok)
+    size_t n_chunks = 0;    ///< the chunks holding copies
+    size_t n_pinned = 0;    ///< of them the pinned ones
+    double chunk_gb = 0;    ///< the copies' chunks' bytes in GB
+    double pinned_gb = 0;   ///< the pinned ones' bytes in GB
+};
+
+/// The post-load check: no CPU-lane expert without its local copy, and every chunk holding those copies pinned.
+/// No CPU-lane expert at all: nothing to pin, ok without the pinning.
+inline StrictResidentResult strict_resident_check(const StrictResidentTiers& t, const StrictResidentChunks& ch) {
+    StrictResidentResult r;
+    if (t.copied < t.cpu) {
+        char gb[128];
+        std::snprintf(gb, sizeof gb, "%.1f", (t.cpu_bytes - t.copied_bytes) / 1e9);
+        r.why = std::to_string(t.cpu - t.copied) + " of " + std::to_string(t.cpu) + " CPU-lane experts (" + gb +
+                " GB) have no local copy";
+        return r;
+    }
+    if (t.cpu == 0) {
+        r.ok = true;   // (no local CPU experts: the pinning is not required)
+        return r;
+    }
+    r.need_pin = true;
+    const size_t nc = ch.holds.size();
+    for (size_t c = 0; c < nc; ++c) {
+        if (!ch.holds[c]) continue;
+        ++r.n_chunks;
+        const double b = c < ch.bytes.size() ? (double) ch.bytes[c] : 0.0;
+        r.chunk_gb += b / 1e9;
+        if (c < ch.pinned.size() && ch.pinned[c]) {
+            ++r.n_pinned;
+            r.pinned_gb += b / 1e9;
+        }
+    }
+    if (r.n_chunks == 0) {
+        r.why = "no chunk of the copies' arena holds a CPU-lane expert copy";
+        return r;
+    }
+    if (r.n_pinned < r.n_chunks) {
+        char a[64], b[64];
+        std::snprintf(a, sizeof a, "%.1f", r.pinned_gb);
+        std::snprintf(b, sizeof b, "%.1f", r.chunk_gb);
+        r.why = "incomplete CUDA pinning: " + std::to_string(r.n_chunks - r.n_pinned) + " of " +
+                std::to_string(r.n_chunks) + " chunks holding the CPU lane's copies are not pinned (" + a + " of " +
+                b + " GB pinned): a pin failed, DS4_COPY_PIN=0 disabled it, or this run never pins them";
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
+}  // namespace maya::ds4

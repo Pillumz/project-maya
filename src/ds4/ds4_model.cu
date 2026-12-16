@@ -52,6 +52,7 @@
 #include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
+#include "ds4_strict_resident.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -4040,6 +4041,8 @@ struct Model::Impl {
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
         }
+        // (MAYA_DS4_STRICT_RESIDENT=1: the settings it requires, refused before any device is touched)
+        if (!strict_resident_preflight(err)) return false;
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
@@ -5791,6 +5794,9 @@ struct Model::Impl {
                 workers.back()->start();
             }
         if (cp_pin_last()) cp_pin();   // (#589: after every pinned buffer above, before the paths are timed)
+        // (MAYA_DS4_STRICT_RESIDENT=1: the copies and their pins verified once the load's pinning is done, in
+        //  either order - cp_pin ran here or already inside copy_experts)
+        if (!strict_resident_verify(err)) return false;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (!init_peer_ar(err)) return false; // after expert placement: optional scratch does not shrink the expert cache
         if (!init_peer_window(err)) return false; // the decode windows' peer pool (DS4_HIP_PEER_AR_DECODE)
@@ -9636,6 +9642,88 @@ struct Model::Impl {
                 for (size_t i; (i = next.fetch_add(1)) < maps.size();) os::populate_fresh(maps[i].first, maps[i].second);
             });
         for (auto& t : th) t.join();
+    }
+    // MAYA_DS4_STRICT_RESIDENT=1 (opt-in, a GGUF's; ds4_strict_resident.hpp): strict fixed expert residency - the
+    // CPU lane's experts all copied into RAM and their chunks CUDA-pinned, nothing a routed expert needs read from
+    // the SSD at run time.  It builds on DS4_REQUIRE_ALL_RAM=1 (strict_ram below: every CPU expert copied, no disk
+    // fallback) and requires --mmap-experts off, --no-expert-cache, no RAM store, no copy swap, no RAM tier and
+    // pinning on; the state is verified after the load's pinning (strict_resident_verify).  Unset: none of it.
+    static bool strict_resident() {
+        return strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT"));
+    }
+    bool strict_resident_preflight(std::string& err) {
+        if (!strict_resident()) return true;
+        StrictResidentConfig c;
+        c.gguf = pk.gguf;
+        const char* req = std::getenv("DS4_REQUIRE_ALL_RAM");
+        c.require_all_ram = req != nullptr && std::atoi(req) != 0;
+        c.mmap_experts = o.mmap_experts;
+        c.expert_cache = o.expert_cache;
+        c.ssd_store = store_request() != 0.0;
+        c.copy_swap = copy_swap;
+        c.ram_tier = ram_tier;
+        const char* pin = std::getenv("DS4_COPY_PIN");
+        c.copy_pin_off = pin != nullptr && std::atoi(pin) == 0;
+        std::string why;
+        if (!strict_resident_config_ok(c, why)) {
+            err = "MAYA_DS4_STRICT_RESIDENT: " + why;
+            return false;
+        }
+        std::fprintf(stderr, "ds4: strict resident (MAYA_DS4_STRICT_RESIDENT=1): every CPU-lane expert copied into RAM "
+                             "and its chunks CUDA-pinned, nothing read from the SSD at run time (DS4_REQUIRE_ALL_RAM=1, "
+                             "--mmap-experts off, --no-expert-cache, no RAM store, no copy swap, no RAM tier)\n");
+        return true;
+    }
+    // After the load's pinning (cp_pin, in either order): every CPU-lane expert has its local copy and every chunk
+    // holding those copies is pinned for CUDA.  A run no expert of which lands on the CPU lane (all in VRAM or the
+    // helper GPU's pool) has nothing to pin and passes without it.
+    bool strict_resident_verify(std::string& err) {
+        if (!strict_resident()) return true;
+        StrictResidentTiers t;
+        for (const Layer& l : L) {
+            if (away(l.il)) continue;   // (the pool: the other side's layers - never copied here)
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) continue;   // (VRAM's / the helper's)
+                ++t.cpu;
+                t.cpu_bytes += (double) l.blob;
+                if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
+                    ++t.copied;
+                    t.copied_bytes += (double) l.blob;
+                }
+            }
+        }
+        StrictResidentChunks ch;
+        ch.holds.assign(ram_chunks.size(), 0);
+        ch.pinned = zc_chunk;
+        ch.bytes = ram_chunk_bytes;
+        for (const Layer& l : L) {
+            if (away(l.il)) continue;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.ram.empty() || l.ram[(size_t) e] < 0) continue;
+                const std::array<uint8_t*, kMaxNH>& parts = ram_part[(size_t) l.ram[(size_t) e]];
+                for (int X = 0; X < NH; ++X)
+                    for (size_t c = 0; c < ram_chunks.size(); ++c)   // (the chunk a slot's part lies in, as zc_pin)
+                        if (parts[(size_t) X] >= ram_chunks[c] &&
+                            parts[(size_t) X] < ram_chunks[c] + ram_chunk_bytes[c]) {
+                            ch.holds[c] = 1;
+                            break;
+                        }
+            }
+        }
+        const StrictResidentResult r = strict_resident_check(t, ch);
+        if (!r.ok) {
+            err = "MAYA_DS4_STRICT_RESIDENT: " + r.why;
+            return false;
+        }
+        if (!r.need_pin) {
+            std::fprintf(stderr, "ds4: strict resident: every routed expert is in VRAM or the helper's pool - no "
+                                 "CPU-lane copies, no pinning required\n");
+            return true;
+        }
+        std::fprintf(stderr, "ds4: strict resident: %zu CPU-lane expert copies local (%.1f GB); %zu of %zu chunk(s) "
+                             "holding them CUDA-pinned (%.1f GB of %.1f GB)\n",
+                     t.copied, t.copied_bytes / 1e9, r.n_pinned, r.n_chunks, r.pinned_gb, r.chunk_gb);
+        return true;
     }
     bool copy_experts(const std::vector<std::pair<int, int>>& hot, std::string& err) {
         const char* require_ram = std::getenv("DS4_REQUIRE_ALL_RAM");
