@@ -9802,7 +9802,7 @@ struct Model::Impl {
         const char* fixed = std::getenv("MAYA_DS4_SSD_ALLOWLIST");
         const char* limit = std::getenv("MAYA_DS4_SSD_LIMIT_MIB");
         if (limit && (!ssd_adapt || !ssd_tier_limit(chain.stage, limit))) {
-            err = "MAYA_DS4_SSD_LIMIT_MIB requires MAYA_DS4_SSD_INITIAL and 1 to 6144 MiB (tail: 4096 max)";
+            err = "MAYA_DS4_SSD_LIMIT_MIB requires MAYA_DS4_SSD_INITIAL and a positive integer (front/relay/tail max: 10240/6144/4096 MiB)";
             return false;
         }
         if (const char* path = ssd_adapt ? std::getenv("MAYA_DS4_SSD_INITIAL") : fixed) {

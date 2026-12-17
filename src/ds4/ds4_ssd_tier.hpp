@@ -16,7 +16,7 @@ namespace maya::ds4 {
 inline uint64_t ssd_tier_limit(int stage, const char* mib = nullptr) {
     if (stage < 1 || stage > 3) return 0;
     if (!mib) return stage == 3 ? uint64_t{4} << 30 : uint64_t{2} << 30;
-    const uint64_t maximum = stage == 3 ? 4096 : 6144;
+    const uint64_t maximum = stage == 1 ? 10240 : (stage == 2 ? 6144 : 4096);
     uint64_t value = 0;
     for (; *mib; ++mib) {
         if (*mib < '0' || *mib > '9') return 0;

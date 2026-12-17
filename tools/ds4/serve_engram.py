@@ -2,11 +2,13 @@
 """Expose only the packed layer-14 Q5_K Engram rows on loopback for a private SSH tunnel."""
 import argparse
 import os
-from pathlib import Path
+import select
 import socket
 import socketserver
 import struct
 import threading
+import time
+from pathlib import Path
 
 HEADER = struct.Struct('<IIQ')
 OP = 0x3147454D
@@ -30,14 +32,24 @@ def table(pack):
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.request.settimeout(600)
         server = self.server
+        self.request.settimeout(server.frame_timeout)
         jobs = rows = 0
         try:
             while True:
-                head = self.rfile.read(HEADER.size)
-                if not head:
-                    return
+                # A supervised relay keeps one connection per reader for its whole
+                # lifetime. Allow idle time between batches, but bound partial frames.
+                if server.controller_timeout and jobs:
+                    self.request.settimeout(None)
+                    first = self.rfile.read(1)
+                    if not first:
+                        return
+                    self.request.settimeout(server.frame_timeout)
+                    head = first + self.rfile.read(HEADER.size - 1)
+                else:
+                    head = self.rfile.read(HEADER.size)
+                    if not head:
+                        return
                 op, flags, length = HEADER.unpack(head)
                 if op != OP or flags or not 12 <= length <= 4 + 8 * 512 or (length - 4) % 8:
                     return
@@ -67,14 +79,29 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 32
+    frame_timeout = 600
 
-    def __init__(self, port, pack):
+    def __init__(self, port, pack, controller_timeout=0):
+        self.controller_timeout = controller_timeout
+        self.deadline = time.monotonic() + controller_timeout
         path, self.base, self.size = table(pack)
         super().__init__(('127.0.0.1', port), Handler)
         self.fd = os.open(path, os.O_RDONLY)
         os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
         self.capacity = threading.BoundedSemaphore(24)
         self.log_lock = threading.Lock()
+
+    def service_actions(self):
+        if self.controller_timeout:
+            if time.monotonic() >= self.deadline:
+                raise SystemExit('Engram controller timeout')
+            if select.select([0], [], [], 0)[0]:
+                beat = os.read(0, 4096)
+                if not beat:
+                    raise SystemExit(0)
+                if beat.strip(b'\n'):
+                    raise SystemExit('invalid Engram heartbeat')
+                self.deadline = time.monotonic() + self.controller_timeout
 
     def process_request(self, request, address):
         if self.capacity.acquire(blocking=False):
@@ -93,7 +120,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pack', type=Path, required=True)
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--controller-timeout', type=int, default=0,
+                        help='supervise via newline heartbeats on stdin; keep established idle readers')
     args = parser.parse_args()
-    with Server(args.port, args.pack) as service:
+    if not 0 <= args.controller_timeout <= 600:
+        parser.error('controller timeout must be 0..600 seconds')
+    with Server(args.port, args.pack, args.controller_timeout) as service:
         print('Engram ready', service.server_address, service.base, service.size, flush=True)
         service.serve_forever()
