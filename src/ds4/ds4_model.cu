@@ -5929,6 +5929,7 @@ struct Model::Impl {
             if (!chain.enabled())
                 if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
             std::string e;
+            if (chain.enabled() && !chain.await_downstream(std::getenv("MAYA_DS4_CHAIN_READY"), err)) return false;
             bool linked = part_connect(e);
             if (!linked && front_only && !chain.enabled()) {
                 // (MAYA_MIXED_FRONT: both engines start together - the part may still be loading its layers; waited

@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -185,6 +187,45 @@ struct Stage {
     }
 };
 
+void startup_barrier() {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+    Stage a(0,true), b(15,true), c(30,false);
+    std::string err;
+    CHECK(a.chain.await_downstream(nullptr,err));
+    CHECK(!a.chain.await_downstream("relative",err));
+    char dir[] = "/tmp/ds4-chain-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    const fs::path root(dir), front = root / "front", relay = root / "relay";
+    CHECK(!c.chain.await_downstream(dir,err));
+    CHECK(!b.chain.await_downstream(dir,err));
+    CHECK(!b.chain.await_downstream(relay.c_str(),err,10ms));
+    CHECK(err.find("timed out") != std::string::npos);
+    fs::create_symlink(front,relay);
+    CHECK(!b.chain.await_downstream(relay.c_str(),err));
+    CHECK(fs::remove(relay));
+
+    auto wait = [](const part::Chain& chain, const fs::path& path) {
+        std::string err;
+        return chain.await_downstream(path.c_str(),err,3s);
+    };
+    auto f = std::async(std::launch::async, wait, a.chain, front);
+    auto r = std::async(std::launch::async, wait, b.chain, relay);
+    CHECK(r.wait_for(40ms) == std::future_status::timeout);
+    auto tc=c.serve_one();
+    CHECK(std::ofstream(relay));
+    CHECK(r.get() && b.link(c));
+    CHECK(f.wait_for(40ms) == std::future_status::timeout);
+    auto tb=b.serve_one();
+    CHECK(std::ofstream(front));
+    CHECK(f.get() && a.link(b));
+    int t=0;
+    CHECK(a.forward(&t,1,1,err,0));
+    CHECK(a.sample(0,1,1,0,0,0)==101);
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    CHECK(fs::remove_all(root)==3);
+}
+
 void exercise() {
     Stage a(0,true), b(15,true), c(30,false);
     auto tc=c.serve_one(); CHECK(b.link(c));
@@ -302,6 +343,7 @@ int main() {
             CHECK(tail.part_keep_source(j)==(j==3));
         }
     }
+    startup_barrier();
     exercise();
     vision(false);
     vision(true);

@@ -2,6 +2,9 @@
 #pragma once
 
 #include "ds4_part_net.hpp"
+#include <chrono>
+#include <filesystem>
+#include <thread>
 
 namespace maya::ds4::part {
 
@@ -56,6 +59,32 @@ struct Chain {
             return false;
         }
         return true;
+    }
+
+    // Optional local barrier after weight load. A listening SSH forward is
+    // not evidence that the remote stage is ready. Do not probe it with a
+    // sacrificial connection, retry a failed hello or change the wire protocol.
+    bool await_downstream(const char* path, std::string& err,
+                          std::chrono::milliseconds limit = std::chrono::seconds(420)) const {
+        if (!path) return true;
+        namespace fs = std::filesystem;
+        if ((stage != 1 && stage != 2) || !fs::path(path).is_absolute()) {
+            err = "MAYA_DS4_CHAIN_READY requires an absolute marker path on a chain front or relay";
+            return false;
+        }
+        const auto until = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < until) {
+            std::error_code ec;
+            const auto status = fs::symlink_status(path, ec);
+            if (!ec && fs::is_regular_file(status)) return true;
+            if (status.type() != fs::file_type::not_found) {
+                err = "MAYA_DS4_CHAIN_READY: invalid downstream marker";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        err = "MAYA_DS4_CHAIN_READY: downstream stage timed out";
+        return false;
     }
 
     // Extend both hello and acknowledgement. A v1 server may ignore trailing fields;
