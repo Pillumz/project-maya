@@ -124,8 +124,13 @@ struct PreDraft {
     std::vector<int> d;
     std::vector<float> c;
 } part_pre;
+// v9 tail: end position of the committed rows seeded into all MTP rings.
+// A verify may have advanced trunk pos speculatively; never snapshot that gap.
+int64_t part_mtp_pos = 0;
+bool part_mtp_ready() const { return !chain.draft_prefix() || !chain.draft_owner() || part_mtp_pos == pos; }
 void part_clear_draft() {
-    part_pre.have = false;
+    if (chain.draft_prefix()) part_pre = PreDraft();
+    else part_pre.have = false;
     part_dargs = DraftArgs();
     drafts_q = false;
 }
@@ -652,7 +657,7 @@ bool part_restore_check(int64_t limit, bool here, int64_t here_pos) {
     (void) r.get<int32_t>();
     const bool ok = r.get<int32_t>() != 0;
     const int64_t p = r.get<int64_t>();
-    if (ok != here || (ok && p != here_pos)) {
+    if ((chain.draft_prefix() && (r.bad || r.at != r.n)) || ok != here || (ok && p != here_pos)) {
         part_lost("the part restored to " + std::to_string(ok ? p : -1) + ", this PC to " +
                   std::to_string(here ? here_pos : -1));
         return false;
@@ -671,6 +676,12 @@ bool part_prefix(uint32_t op, const void* ids, int64_t n, int64_t& ack) {
     const auto& check = keep ? toks : shared_start.ids;
     if (check.size() != (size_t) n || std::memcmp(check.data(), ids, bytes)) return false;
     ack = 0;
+    if (chain.draft_prefix()) {
+        if (keep && !part_mtp_ready()) return false;
+        // A cached proposal for the same seed token is not valid across a
+        // change of history, nor are its sampling arguments on the tail.
+        part_clear_draft();
+    }
     if (keep) {
         // At the first cut of a fresh prompt there cannot be an earlier
         // checkpoint, a user turn, a picture or a second copy of the state.
@@ -697,6 +708,10 @@ bool part_prefix(uint32_t op, const void* ids, int64_t n, int64_t& ack) {
     } else {
         if (!slot_load(state.data(), state.size(), n, e, nullptr) || pos != n || toks != shared_start.ids)
             return false;
+        if (chain.draft_prefix()) {
+            if (!slot_checks().empty()) return false;
+            if (chain.draft_owner()) part_mtp_pos = n;
+        }
     }
     ack = n;
     std::fprintf(stderr, "ds4 chain: stage=%d prefix=%s tokens=%lld bytes=%zu\n",
@@ -1400,7 +1415,8 @@ std::string part_session() {
             fail.clear();
             break;
         case part::kCheckpoint:
-            checkpoint(r.get<int32_t>());
+            if (!part_mtp_ready()) ok = false, err = "chain DSpark checkpoint before MTP seed";
+            else checkpoint(r.get<int32_t>());
             break;
         case part::kRestore: {
             reply = true;

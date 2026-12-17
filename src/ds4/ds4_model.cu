@@ -4071,6 +4071,9 @@ struct Model::Impl {
                     return false;
                 }
         }
+        if (chain.enabled()) chain.lookup = o.lookup;
+        if (!chain.configure_prefix(std::getenv("MAYA_DS4_CHAIN_PREFIX"), o.vision || o.vision_only,
+                                    !o.ablate.empty(), err, std::getenv("MAYA_DS4_CHAIN_DSPARK_PREFIX"))) return false;
         if (chain.dspark) {
             if (!pk.gguf || !chain.draft_geometry(g) || o.vision || o.vision_only || o.tp != 1 ||
                 o.gpus.size() != 1 || !strict_resident() || sample_drafts || fly_cfg().window > 0 ||
@@ -4080,12 +4083,10 @@ struct Model::Impl {
                 return false;
             }
             o.dspark = chain.draft_owner();   // local loader only; draft_block() also exposes the remote drafter
-            std::fprintf(stderr, "ds4 chain: DSpark v6 stage=%d blocks=%d verify=exact\n", chain.stage, g.n_mtp);
+            std::fprintf(stderr, "ds4 chain: DSpark v%u stage=%d blocks=%d verify=exact\n",
+                         chain.version(), chain.stage, g.n_mtp);
         }
-        if (!chain.configure_prefix(std::getenv("MAYA_DS4_CHAIN_PREFIX"), o.vision || o.vision_only,
-                                    !o.ablate.empty(), err)) return false;
         if (chain.enabled()) {
-            chain.lookup = o.lookup;
             if (chain.prefix)
                 std::fprintf(stderr, "ds4 chain: text shared prefix v%u, one RAM snapshot per stage\n", chain.version());
             part_hi = chain.end(g.nl);
@@ -5937,6 +5938,10 @@ struct Model::Impl {
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
+        if (!chain.draft_prefix_layout(g, L, chunk, tap_cap)) {
+            err = "chain v9 needs 128-row windows, chunks off or >=256 and all three MTP rings on the tail";
+            return false;
+        }
         reset();
         blas_warm_start();
         p2p_place();
@@ -11577,6 +11582,7 @@ struct Model::Impl {
 
     void reset() {
         if (chain.dspark) part_clear_draft();
+        if (chain.draft_prefix()) part_mtp_pos = 0;
         if (part_link()) part_mirror(part::kReset, part::Writer());
         pos = 0;
         toks.clear();
@@ -11611,25 +11617,30 @@ struct Model::Impl {
     }
     void snap_into(Check& c) {
         c.pos = pos;
+        // v9 uses these checkpoints for three additional MTP rings. Do not
+        // advertise a position when any of the asynchronous copies failed.
+        const auto checked = [&](cudaError_t status) {
+            if (status != cudaSuccess && chain.draft_prefix()) c.pos = -1;
+        };
         c.win.resize(L.size());
         c.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            checked(cudaSetDevice(d.id));
             c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
+            checked(cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st));
             if (l.c_kv) {
                 c.comp[2 * i].resize((size_t) l.ratio * g.hd);
                 c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
+                checked(cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st));
+                checked(cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
+                                        cudaMemcpyDeviceToHost, d.st));
             }
         }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            checked(cudaSetDevice(d.id));
+            checked(cudaStreamSynchronize(d.st));
         }
     }
 
@@ -11723,23 +11734,32 @@ struct Model::Impl {
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
+        bool copied = true;
+        const auto checked = [&](cudaError_t status) {
+            if (status != cudaSuccess && chain.draft_prefix()) copied = false;
+        };
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                checked(cudaSetDevice(d.id));
+                checked(cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st));
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    checked(cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st));
+                    checked(cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
+                                            cudaMemcpyHostToDevice, d.st));
                 }
             }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            checked(cudaSetDevice(d.id));
+            checked(cudaStreamSynchronize(d.st));
+        }
+        if (!copied) {
+            part_mtp_pos = -1;
+            return false;
         }
         pos = c.pos;
+        if (chain.draft_prefix() && chain.draft_owner()) part_mtp_pos = pos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         slot_held = false;
@@ -19868,6 +19888,10 @@ struct Model::Impl {
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
         if (g.n_mtp == 0 || n <= 0) return true;
+        if (chain.draft_prefix() && n < g.win && p0 != part_mtp_pos) {
+            err = "chain v9: noncontiguous MTP seed";
+            return false;
+        }
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
             return false;
@@ -19924,12 +19948,17 @@ struct Model::Impl {
                 ext_to_ring(d.ext, l.win, p0 + a, g.win, na, HD, d.st);
             }
         }
+        if (chain.draft_prefix()) part_mtp_pos = p0 + n;
         return true;
     }
 
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
                int top_k, float min_p, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min,
                int min_n) {
+        if (!part_mtp_ready()) {
+            err = "chain v9: stale MTP state";
+            return false;
+        }
         if (part_link())
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
@@ -23999,6 +24028,7 @@ struct Model::Impl {
         return true;
     }
     int yoco_layer() const {
+        if (chain.draft_prefix()) return -1;   // v9 takes all taps through the exact cut
         if (yoco_mode() == 0 || chunk <= 0 || g.nl < 2 || (int) g.ratios.size() < g.nl) return -1;
         int yl = -1;
         for (int il = 0; il < g.nl && yl < 0; ++il)
@@ -24172,6 +24202,7 @@ struct Model::Impl {
                 }
             }
         }
+        chain.fit_draft_window(fp.ends, g.win);
         if (fp.skip >= 0 && o.verbose && !fp.cone.empty())
             std::fprintf(stderr, "ds4: prompt cone: layer %d from row %d (KV-only before it), layer %d from row %d\n",
                          yl, fp.cone.front(), g.nl - 1, fp.cone.back());
@@ -24240,6 +24271,13 @@ struct Model::Impl {
             run.p0.push_back(pos + (b0 - x0));
             run.T.push_back(fp.ends[(size_t) k] - b0);
             run.seq.push_back(++win_seq);
+        }
+        // Only a complete, unskipped run may seed v9. In-run checkpoints
+        // capture the trunk at an earlier row but the drafter at the run's end.
+        if (chain.draft_prefix() && (k0 != 0 || !run_end || fp.skip >= 0 || snap_slot >= 0 ||
+                                     inner != nullptr || run.T.back() < std::min(n, g.win))) {
+            err = "chain v9 requires a full MTP seed and separate checkpoints";
+            return false;
         }
         // (a part: the chunks before the cut skip as the whole run's do, the cut's chunk is cut where it is; past it
         //  no skip)
@@ -28636,7 +28674,8 @@ void Model::begin_request() {
     //  other idle, its launches behind the driver's lock the loading thread held)
     p_->blas_wait();
     p_->begin_request();
-    p_->part_pre.have = false;
+    if (p_->chain.draft_prefix()) p_->part_clear_draft();
+    else p_->part_pre.have = false;
     if (p_->part_link()) p_->part_mirror(part::kBegin, part::Writer());
 }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {

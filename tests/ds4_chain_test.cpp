@@ -38,7 +38,7 @@ struct Stage {
         double layer_ms=0, head_ms=0, draft_ms=0, verify_ms=0; } st;
     struct {
         int dim=5120, nl=40, vocab=129280, n_mtp=0, hc=4, n_exp=384, k_exp=6;
-        int d_block=5, d_noise=128799, d_rank=256, d_n_exp=128, d_k=3;
+        int d_block=5, d_noise=128799, d_rank=256, d_n_exp=128, d_k=3, win=128;
         std::vector<int> d_targets={37,38,39};
     } g;
     struct { int max_context=256; } o;
@@ -74,12 +74,32 @@ struct Stage {
         CHECK(pos==at+n && keep>0 && keep<=n);
         pos=at+keep;
     }
+    // Three distinct synthetic tail windows. A proposal must never change
+    // these; only committed rows, a checkpoint restore or a prefix take may.
+    using Rings=std::array<std::array<uint8_t,128>,3>;
+    Rings rings{}, saved_rings{};
+    bool stale_seed=false;
+    void seed_rings() {
+        if (!chain.draft_prefix() || !chain.draft_owner()) return;
+        for (int i=0;i<3;++i) rings[i].fill((uint8_t)(pos+17+i));
+        part_mtp_pos=pos;
+    }
+    void enable_v9() {
+        std::string err;
+        CHECK(chain.configure_prefix("1",false,false,err,"1") && chain.version()==9);
+        o.max_context=4096;
+        saved=-1;
+    }
     int calls=0, fail_draft=-1;
     std::vector<int64_t> seeded;
     bool draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                float mp, uint64_t seed, uint64_t counter, int max_n, float floor, float cum, int min_n) {
         if (part_link()) return part_draft(y,d,c,err,t,tp,tk,mp,seed,counter,max_n,floor,cum,min_n);
         CHECK(chain.draft_owner() && g.n_mtp==3 && y>=0 && y<g.vocab && seed==45);
+        if (chain.draft_prefix()) {
+            CHECK(part_mtp_ready());
+            for (int i=0;i<3;++i) for (auto x : rings[i]) CHECK(x==(uint8_t)(pos+17+i));
+        }
         if (calls==fail_draft) { err="synthetic DSpark failure"; return false; }
         d={80,81,82,83,84}; c={1,.9f,.8f,.7f,.6f};
         const int keep[]={0,1,5,2,3};
@@ -99,15 +119,25 @@ struct Stage {
         next=80+acc;
         rollback(at,n,acc+1);
         if (chain.dspark) seeded.push_back(pos);
+        seed_rings();
         return true;
     }
     bool feed_windows(...) { std::abort(); }
     bool forward_chunks(int*, int, int, std::string&) { std::abort(); }
-    void reset() { pos=0; toks.clear(); part_clear_draft(); if (part_link()) part_mirror(part::kReset, {}); }
-    void checkpoint(int slot) {
-        saved=pos; part::Writer w; w.put<int32_t>(slot); part_mirror(part::kCheckpoint,w);
+    void reset() {
+        pos=0; toks.clear(); part_clear_draft();
+        if (chain.draft_prefix()) { rings={}; part_mtp_pos=0; saved=-1; }
+        if (part_link()) part_mirror(part::kReset, {});
     }
-    bool restore(int64_t limit) { part_clear_draft(); if (saved > limit) return false; pos=saved; return true; }
+    void checkpoint(int slot) {
+        CHECK(part_mtp_ready());
+        saved=pos; saved_rings=rings;
+        part::Writer w; w.put<int32_t>(slot); part_mirror(part::kCheckpoint,w);
+    }
+    bool restore(int64_t limit) {
+        part_clear_draft(); if (saved<0 || saved>limit) return false;
+        pos=saved; rings=saved_rings; part_mtp_pos=pos; return true;
+    }
     int pins=0, marks=0, begins=0, biases=0;
     bool fail_sample=false;
     void pin() { ++pins; }
@@ -122,22 +152,30 @@ struct Stage {
         if (wrong_id) ++toks[512];
         kv.front()=10+chain.stage;
         index.front()=20+chain.stage;
+        seed_rings();
+        if (stale_seed) --part_mtp_pos;
     }
-    std::vector<int> slot_checks() const { return {}; }
-    size_t slot_bytes(size_t) const { return oversized ? ChainPrefix::max_bytes+1 : 2+toks.size()*4; }
+    std::vector<int> slot_checks() const {
+        return chain.draft_prefix() && saved>=0 ? std::vector<int>{1} : std::vector<int>{};
+    }
+    size_t ring_bytes() const { return chain.draft_owner() ? sizeof(rings) : 0; }
+    size_t slot_bytes(size_t) const { return oversized ? ChainPrefix::max_bytes+1 : 2+toks.size()*4+ring_bytes(); }
     size_t slot_save(std::vector<uint8_t>& out, std::string&, std::vector<int>) {
         CHECK(!oversized && out.empty());
         out.resize(slot_bytes(0));
         out[0]=kv.front(); out[1]=index.front();
         std::memcpy(out.data()+2,toks.data(),toks.size()*4);
+        if (ring_bytes()) std::memcpy(out.data()+2+toks.size()*4,&rings,sizeof(rings));
         return out.size();
     }
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n, std::string&, void*) {
-        CHECK(bytes==2+(size_t)n*4);
+        CHECK(bytes==2+(size_t)n*4+ring_bytes());
         kv.front()=data[0]; index.front()=data[1];
         if (fail_load) return false;   // simulate a partially written stage
         pos=n; toks.resize(n);
         std::memcpy(toks.data(),data+2,n*4);
+        if (ring_bytes()) std::memcpy(&rings,data+2+n*4,sizeof(rings));
+        saved=-1;
         return true;
     }
     void set_logit_bias(const std::vector<std::pair<int,float>>& e) { biases += (int)e.size(); }
@@ -151,10 +189,11 @@ struct Stage {
         if (spark) CHECK(chain.draft_geometry(g) && chain.version()==6);
         part_lo=from; part_hi=chain.end(g.nl); part_srv=from>0; front_only=outgoing;
         part_timeout_ms=1000; part_host="127.0.0.1";
-        rows.resize(kWin*part_hand_row()); kv.resize(4*256*ckv_rb()); index.resize(4*256*ik_rb());
+        const int cap=spark ? 2048 : 256;   // verify windows past the 1024-token shared start
+        rows.resize(kWin*part_hand_row()); kv.resize(4*cap*ckv_rb()); index.resize(4*cap*ik_rb());
         for (int i : {2,8,14,20}) {
             const size_t s=srcs.size();
-            srcs.push_back({i, i==20 ? 1 : 2, {kv.data()+s*256*ckv_rb()}, {index.data()+s*256*ik_rb()}});
+            srcs.push_back({i, i==20 ? 1 : 2, {kv.data()+s*cap*ckv_rb()}, {index.data()+s*cap*ik_rb()}, cap});
             for (int j=i;j<40;++j) L[j].src=L[j].ik_src=(int)s;
         }
     }
@@ -208,7 +247,9 @@ struct Stage {
         record(t,n);
         compute(n,part_cur);
         if (front_only && !part_window_out(pos,n,t,lr,sr,err)) return false;
-        pos+=n; return true;
+        pos+=n;
+        if (sr!=0) seed_rings();
+        return true;
     }
     bool forward_chunks(const int* t, int n, int lr, std::string& err, int snap, const FeedPlan* fp,
                         int k0, int k1, int after, const std::vector<std::pair<int64_t,bool>>* inner) {
@@ -431,17 +472,18 @@ void dspark_guards() {
         auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
     }
 }
-enum class Fault { none, bad_id, capacity, partial };
-void shared_prefix(bool lookup, Fault fault) {
+enum class Fault { none, bad_id, capacity, partial, stale_seed };
+void shared_prefix(bool lookup, Fault fault, bool spark=false) {
     using Use = ChainPrefix::Use;
-    Stage a(0,true), b(15,true), c(30,false);
+    Stage a(0,true,"15,30",spark), b(15,true,"15,30",spark), c(30,false,"15,30",spark);
     std::string err;
     for (Stage* s : {&a,&b,&c}) {
         s->o.max_context=4096;
         s->chain.lookup=lookup;
-        CHECK(s->chain.configure_prefix("1",false,false,err));
-        CHECK(s->chain.version()==(lookup ? 8u : 7u));
+        if (spark) s->enable_v9();
+        else CHECK(s->chain.configure_prefix("1",false,false,err) && s->chain.version()==(lookup ? 8u : 7u));
     }
+    c.stale_seed=fault==Fault::stale_seed;
     c.wrong_id=fault==Fault::bad_id;
     c.oversized=fault==Fault::capacity;
     b.fail_load=fault==Fault::partial;
@@ -456,7 +498,7 @@ void shared_prefix(bool lookup, Fault fault) {
     a.begin_request(); a.part_mirror(part::kBegin,{});
     int64_t ack=-1;
     const bool kept=a.part_prefix(part::kPrefixKeep,ids.data(),1024,ack);
-    if (fault==Fault::bad_id) {
+    if (fault==Fault::bad_id || fault==Fault::stale_seed) {
         CHECK(!kept && a.front_dead && !a.part_link());
     } else if (fault==Fault::capacity) {
         CHECK(kept && ack==0 && a.sample(0,1,1,0,0,0)==1124);
@@ -469,7 +511,7 @@ void shared_prefix(bool lookup, Fault fault) {
         CHECK(start.plan(ids,1025,false)==Use::none);
         ++ids[1023];   // an unrelated request overwrites the active state on all stages
         CHECK(start.plan(ids,1024,false)==Use::none);
-        a.reset(); CHECK(a.forward(ids.data(),1,1,err,0));
+        a.reset(); CHECK(a.forward(ids.data(),1,1,err,-1));
         CHECK(a.sample(0,1,1,0,0,0)==101 && a.kv.front()==1);
         --ids[1023];
         CHECK(start.plan(ids,1024,false)==Use::take);
@@ -480,12 +522,98 @@ void shared_prefix(bool lookup, Fault fault) {
     a.pc->close(); tb.join(); b.pc->close(); tc.join();
     if (fault==Fault::partial) CHECK(a.pos==1 && b.pos==1 && c.pos==1024);
     for (Stage* s : {&a,&b,&c}) {
-        if (fault==Fault::bad_id || fault==Fault::capacity)
+        if (fault==Fault::bad_id || fault==Fault::capacity || fault==Fault::stale_seed)
             CHECK(s->shared_start.ids.empty() && s->shared_start.state.empty());
         if (fault==Fault::none) {
             CHECK(s->pos==1024 && s->toks==std::vector<int>(1024,7));
             CHECK(s->kv.front()==10+s->chain.stage && s->index.front()==20+s->chain.stage);
         }
+    }
+}
+void draft_prefix(bool fail) {
+    Stage a(0,true,"15,25",true), b(15,true,"15,25",true), c(25,false,"15,25",true);
+    for (Stage* s : {&a,&b,&c}) s->enable_v9();
+    if (fail) c.fail_draft=1;   // fail the piggybacked proposal after a successful take
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    std::string err;
+    std::vector<int> start(1024,7), ids;
+    std::vector<float> conf;
+    int64_t ack=0;
+    auto take=[&] {
+        CHECK(a.part_prefix(part::kPrefixTake,start.data(),1024,ack) && ack==1024);
+        CHECK(a.pos==1024 && !a.part_pre.have && a.part_pre.d.empty() && !a.part_dargs.set);
+    };
+    a.begin_request(); a.part_mirror(part::kBegin,{});
+    CHECK(a.part_prefix(part::kPrefixKeep,start.data(),1024,ack) && ack==1024);
+    a.reset(); take();
+    a.checkpoint(1);
+    int y=77, next=-1, acc=-1;
+    auto request=[&] { return a.draft(y,ids,conf,err,0,1,1,0,45,21,5,0,0,0); };
+    auto verify=[&] { return a.verify(y,ids,0,1,1,0,45,21,acc,next,err); };
+    CHECK(request());
+    if (fail) {
+        CHECK(!verify() && acc==-1 && a.front_dead && !a.part_link() && !a.part_pre.have);
+        CHECK(!a.part_recover(1024,true,err));
+        tb.join(); b.pc->close(); tc.join();
+        return;
+    }
+    CHECK(verify() && acc==0 && a.pos==1025 && a.part_pre.have);
+    y=next;
+    CHECK(a.part_restore_check(1024,a.restore(1024),1024));
+    CHECK(!a.part_pre.have && request() && verify() && acc==5 && a.pos==1030);
+    y=next;
+    CHECK(a.part_pre.have && a.part_pre.y==y);
+    take();   // same seed, different history: never consume the old proposal
+    CHECK(request() && a.part_pre_hits==0 && verify() && acc==3 && a.pos==1028);
+    take();
+    CHECK(a.sample(0,1,1,0,45,21)==1124 && !a.part_pre.have);
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    CHECK((c.seeded==std::vector<int64_t>{1025,1030,1028}));
+    CHECK(c.calls==6 && a.calls==0 && b.calls==0 && c.part_mtp_ready());
+    for (int i=0;i<3;++i) for (auto x : c.rings[i]) CHECK(x==17+i);
+    for (Stage* s : {&a,&b,&c}) CHECK(!s->part_dargs.set && s->saved<0 && s->pos==1024);
+}
+void draft_prefix_guards() {
+    std::string err;
+    Stage tail(25,false,"15,25",true);
+    auto& k=tail.chain;
+    CHECK(!k.configure_prefix("1",false,false,err));   // still rejected without v9 opt-in
+    CHECK(!k.configure_prefix("0",false,false,err,"1"));
+    CHECK(!k.configure_prefix("1",false,false,err,"bad"));
+    CHECK(!k.configure_prefix("1",true,false,err,"1"));
+    CHECK(!k.configure_prefix("1",false,true,err,"1"));
+    k.lookup=true; CHECK(!k.configure_prefix("1",false,false,err,"1")); k.lookup=false;
+    CHECK(k.version()==6);
+    tail.enable_v9();
+    CHECK(!k.set_image_token("129264",tail.g.vocab,err));
+    struct Ring { bool mtp=false; uint8_t* win=nullptr; };
+    std::vector<Ring> layers(40);
+    for (auto& ring : tail.rings) layers.push_back({true,ring.data()});
+    CHECK(k.draft_prefix_layout(tail.g,layers,256,128));
+    CHECK(!k.draft_prefix_layout(tail.g,layers,256,127));
+    CHECK(!k.draft_prefix_layout(tail.g,layers,128,128));
+    layers.back().win=nullptr; CHECK(!k.draft_prefix_layout(tail.g,layers,256,128));
+    layers.pop_back(); CHECK(!k.draft_prefix_layout(tail.g,layers,256,128));
+    std::vector<int> ends={256,512,513};
+    k.fit_draft_window(ends,128);
+    CHECK((ends==std::vector<int>{256,385,513}));
+    Stage relay(15,true,"15,25",true);
+    relay.enable_v9();
+    part::Writer hello; k.write(hello);
+    part::Reader ok(hello.b); CHECK(relay.chain.matches(ok,1));
+    hello.b.push_back(0); part::Reader extra(hello.b); CHECK(!relay.chain.matches(extra,1));
+    hello.b.resize(16); part::Reader legacy(hello.b); CHECK(!relay.chain.matches(legacy,1));
+    for (int version : {6,7,8,9}) {
+        Stage b(15,true,"15,25",true), c(25,false,"15,25",version==6 || version==9);
+        b.enable_v9();
+        if (version==9) { c.enable_v9(); c.g.n_mtp=0; }
+        if (version==7 || version==8) {
+            CHECK(!c.chain.configure_prefix("1",false,false,err,"1"));
+            c.chain.lookup=version==8; CHECK(c.chain.configure_prefix("1",false,false,err));
+        }
+        CHECK(c.chain.version()==(uint32_t)version);
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
     }
 }
 void failure() {
@@ -554,6 +682,11 @@ int main() {
     }
     for (auto fault : {Fault::none,Fault::bad_id,Fault::capacity,Fault::partial}) shared_prefix(false,fault);
     shared_prefix(true,Fault::none);
+    draft_prefix_guards();
+    for (auto fault : {Fault::none,Fault::bad_id,Fault::capacity,Fault::partial,Fault::stale_seed})
+        shared_prefix(false,fault,true);
+    draft_prefix(false);
+    draft_prefix(true);
     startup_barrier();
     exercise();
     vision(false);

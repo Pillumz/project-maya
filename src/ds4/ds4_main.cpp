@@ -1944,7 +1944,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         m.set_progress(progress);
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
-        static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        // v9 must checkpoint the MTP rings *before* the last token. An in-run
+        // trunk snapshot would instead carry the drafter's post-run rings.
+        static const bool force_last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        const bool last_window = force_last_window || (chain_prefix && m.has_drafter());
         static const bool batch_marked_tail = [] {
             const char* v = ds4_env("DS4_BATCH_MARKED_TAIL");
             return v != nullptr && std::strcmp(v, "1") == 0;

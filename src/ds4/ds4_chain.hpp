@@ -12,15 +12,20 @@ namespace maya::ds4::part {
 struct Chain {
     int first = 0, second = 0, stage = 0;   // stages 1..3; 0 preserves the original two-peer protocol
     bool lookup = false;
-    bool prefix = false;   // v7/v8: one RAM prefix on each stage
-    bool dspark = false;   // v6: only the tail holds MTP weights, all three stages verify
+    bool prefix = false;   // v7/v8/v9: one RAM prefix on each stage
+    bool dspark = false;   // v6/v9: only the tail holds MTP weights, all three stages verify
+    bool draft_prefix() const { return dspark && prefix; }
     bool verifies() const { return lookup || dspark; }
     bool draft_owner() const { return dspark && stage == 3; }
     static constexpr int draft_block = 5;
     bool enabled() const { return stage != 0; }
     int image_token = -1;   // v4/v5: the tower stays on the front, image row tags follow the tokens
     bool vision() const { return enabled() && image_token >= 0; }
-    uint32_t version() const { return !enabled() ? 1u : dspark ? 6u : (prefix ? 7u : vision() ? 4u : 2u) + (lookup ? 1u : 0u); }
+    uint32_t version() const {
+        if (!enabled()) return 1u;
+        if (dspark) return prefix ? 9u : 6u;
+        return (prefix ? 7u : vision() ? 4u : 2u) + (lookup ? 1u : 0u);
+    }
     bool set_image_token(const char* s, int vocab, std::string& err) {
         if (!s || !*s) return true;
         if (dspark || prefix) {
@@ -96,15 +101,43 @@ struct Chain {
         return true;
     }
 
-    bool configure_prefix(const char* setting, bool vision, bool ablation, std::string& err) {
+    bool configure_prefix(const char* setting, bool vision, bool ablation, std::string& err,
+                          const char* combined = nullptr) {
         prefix = false;
+        // Do not silently turn an old, invalid pair of flags into a new protocol.
+        const bool v9 = combined && std::strcmp(combined, "0") != 0;
+        if (v9 && (std::strcmp(combined, "1") || !setting || std::strcmp(setting, "1") || !dspark || lookup)) {
+            err = "MAYA_DS4_CHAIN_DSPARK_PREFIX=1 needs both chain DSpark and prefix, --suffix-draft 0";
+            return false;
+        }
         if (!setting || std::strcmp(setting, "0") == 0) return true;
-        if (std::strcmp(setting, "1") || !enabled() || dspark || this->vision() || vision || ablation) {
-            err = "MAYA_DS4_CHAIN_PREFIX=1 requires a text chain, --dspark none, --vision off and no ablation";
+        if (std::strcmp(setting, "1") || !enabled() || dspark != v9 || this->vision() || vision || ablation) {
+            err = "MAYA_DS4_CHAIN_PREFIX=1 needs --vision off, no ablation and explicit v9 for DSpark";
             return false;
         }
         prefix = true;
         return true;
+    }
+
+    // All Layer windows are copied by the slot and checkpoint paths. A v9 tail
+    // needs all three MTP rings in that same array; no upstream stage owns one.
+    template<class Geometry, class Layers>
+    bool draft_prefix_layout(const Geometry& g, const Layers& layers, int chunk, int taps) const {
+        if (!draft_prefix()) return true;
+        if (!draft_geometry(g) || g.win != 128 || layers.size() != (size_t) (g.nl + g.n_mtp) ||
+            (chunk && (chunk < 2 * g.win || taps < g.win))) return false;
+        for (size_t i = 0; i < layers.size(); ++i)
+            if (layers[i].mtp != (i >= (size_t) g.nl) || (layers[i].mtp && !layers[i].win)) return false;
+        return true;
+    }
+
+    // Only the last chunk supplies taps. For long reads, rounding the chunk
+    // width up can otherwise leave less than one window in that chunk.
+    void fit_draft_window(std::vector<int>& ends, int win) const {
+        if (draft_prefix() && ends.size() > 1) {
+            int& split = ends[ends.size() - 2];
+            if (ends.back() - split < win) split = ends.back() - win;
+        }
     }
 
     // Optional local barrier after weight load. A listening SSH forward is
@@ -142,14 +175,15 @@ struct Chain {
         w.put<int32_t>(stage);
         if (vision()) w.put<int32_t>(image_token);
         if (dspark) w.put<int32_t>(lookup ? 1 : 0);
-        if (prefix) w.put<uint32_t>(version());   // require an explicit v7/v8 acknowledgement
+        if (prefix) w.put<uint32_t>(version());   // require an explicit v7/v8/v9 acknowledgement
     }
     bool matches(Reader& r, int direction) const {
         if (!enabled()) return true;
         const int a = r.get<int32_t>(), b = r.get<int32_t>(), peer = r.get<int32_t>();
         if (vision() && r.get<int32_t>() != image_token) return false;
-        if (dspark && (r.get<int32_t>() != (lookup ? 1 : 0) || r.at != r.n)) return false;
+        if (dspark && r.get<int32_t>() != (lookup ? 1 : 0)) return false;
         if (prefix && r.get<uint32_t>() != version()) return false;
+        if (dspark && r.at != r.n) return false;
         return !r.bad && a == first && b == second && peer == stage + direction;
     }
 };
