@@ -4396,6 +4396,10 @@ int main(int argc, char** argv) {
     }
     o.vision_only = !enc_rgb.empty();
     const char* chain = std::getenv("MAYA_DS4_CHAIN");
+    if (std::getenv("MAYA_DS4_CHAIN_DSPARK") && !dspark_on_asked) {
+        std::fprintf(stderr, "maya-ds4: MAYA_DS4_CHAIN_DSPARK requires explicit --dspark on on all stages\n");
+        return 2;
+    }
     if (chain && *chain && o.part_from > 0 && !part_port) {
         std::fprintf(stderr, "maya-ds4: a chain stage with --part-from needs --part-serve\n");
         return 2;

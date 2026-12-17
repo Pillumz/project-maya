@@ -36,7 +36,11 @@ double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::
 struct Stage {
     struct Stats { int tokens=0, drafts_rounds=0, drafts_offered=0, drafts_accepted=0, draft_reached[8]{}, draft_kept[8]{};
         double layer_ms=0, head_ms=0, draft_ms=0, verify_ms=0; } st;
-    struct { int dim=5120, nl=40, vocab=129280, n_mtp=0, hc=4; } g;
+    struct {
+        int dim=5120, nl=40, vocab=129280, n_mtp=0, hc=4, n_exp=384, k_exp=6;
+        int d_block=5, d_noise=128799, d_rank=256, d_n_exp=128, d_k=3;
+        std::vector<int> d_targets={37,38,39};
+    } g;
     struct { int max_context=256; } o;
     struct Dev { int id=0, st=0; } devs[1];
     struct Layer { int dev=0, src=-1, ik_src=-1; } L[40];
@@ -70,11 +74,23 @@ struct Stage {
         CHECK(pos==at+n && keep>0 && keep<=n);
         pos=at+keep;
     }
-    bool draft(...) { std::abort(); }
+    int calls=0, fail_draft=-1;
+    std::vector<int64_t> seeded;
+    bool draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
+               float mp, uint64_t seed, uint64_t counter, int max_n, float floor, float cum, int min_n) {
+        if (part_link()) return part_draft(y,d,c,err,t,tp,tk,mp,seed,counter,max_n,floor,cum,min_n);
+        CHECK(chain.draft_owner() && g.n_mtp==3 && y>=0 && y<g.vocab && seed==45);
+        if (calls==fail_draft) { err="synthetic DSpark failure"; return false; }
+        d={80,81,82,83,84}; c={1,.9f,.8f,.7f,.6f};
+        const int keep[]={0,1,5,2,3};
+        const int n=keep[calls++%5];
+        if (n<5) d[n]=55;
+        return true;
+    }
     bool verify(int y, const std::vector<int>& draft_ids, float t, float tp, int tk, float mp,
                 uint64_t seed, uint64_t counter, int& acc, int& next, std::string& err) {
         if (part_link()) return part_verify(y,draft_ids,t,tp,tk,mp,seed,counter,acc,next,err);
-        CHECK(chain.stage==3 && chain.lookup && y==77 && counter==21 && seed==45);
+        CHECK(chain.stage==3 && chain.verifies() && (chain.dspark || y==77) && counter==21 && seed==45);
         const int64_t at=pos;
         const int n=(int)draft_ids.size()+1;
         compute(n,part_cur); pos+=n;
@@ -82,15 +98,16 @@ struct Stage {
         while (acc<n-1 && draft_ids[acc]==80+acc) ++acc;
         next=80+acc;
         rollback(at,n,acc+1);
+        if (chain.dspark) seeded.push_back(pos);
         return true;
     }
     bool feed_windows(...) { std::abort(); }
     bool forward_chunks(int*, int, int, std::string&) { std::abort(); }
-    void reset() { pos=0; if (part_link()) part_mirror(part::kReset, {}); }
+    void reset() { pos=0; part_clear_draft(); if (part_link()) part_mirror(part::kReset, {}); }
     void checkpoint(int slot) {
         saved=pos; part::Writer w; w.put<int32_t>(slot); part_mirror(part::kCheckpoint,w);
     }
-    bool restore(int64_t limit) { if (saved > limit) return false; pos=saved; return true; }
+    bool restore(int64_t limit) { part_clear_draft(); if (saved > limit) return false; pos=saved; return true; }
     int pins=0, marks=0, begins=0, biases=0;
     bool fail_sample=false;
     void pin() { ++pins; }
@@ -100,12 +117,14 @@ struct Stage {
 
 #include "../src/ds4/ds4_part_impl.inc"
 
-    Stage(int from, bool outgoing, const char* cuts="15,30") {
+    Stage(int from, bool outgoing, const char* cuts="15,30", bool spark=false) {
         std::string err;
-        CHECK(chain.configure(cuts, g.nl, from, outgoing, false, 1, false, err));
+        CHECK(chain.configure(cuts, g.nl, from, outgoing, spark, 1, false, err, spark ? "1" : nullptr));
+        if (chain.draft_owner()) g.n_mtp=3;
+        if (spark) CHECK(chain.draft_geometry(g) && chain.version()==6);
         part_lo=from; part_hi=chain.end(g.nl); part_srv=from>0; front_only=outgoing;
         part_timeout_ms=1000; part_host="127.0.0.1";
-        rows.resize(chunk*part_hand_row()); kv.resize(4*256*ckv_rb()); index.resize(4*256*ik_rb());
+        rows.resize(kWin*part_hand_row()); kv.resize(4*256*ckv_rb()); index.resize(4*256*ik_rb());
         for (int i : {2,8,14,20}) {
             const size_t s=srcs.size();
             srcs.push_back({i, i==20 ? 1 : 2, {kv.data()+s*256*ckv_rb()}, {index.data()+s*256*ik_rb()}});
@@ -298,6 +317,92 @@ void suffix() {
     a.pc->close(); tb.join(); b.pc->close(); tc.join();
     CHECK(b.pos==expected && c.pos==expected);
 }
+void dspark(bool lookup) {
+    Stage a(0,true,"15,25",true), b(15,true,"15,25",true), c(25,false,"15,25",true);
+    a.chain.lookup=b.chain.lookup=c.chain.lookup=lookup;
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    a.part_mirror(part::kBegin,{});
+    std::string err;
+    int y=77;
+    int64_t expected=0;
+    std::vector<int> ids;
+    std::vector<float> conf;
+    auto request=[&] { return a.draft(y,ids,conf,err,0,1,1,0,45,21,5,0,0,0); };
+    a.checkpoint(1);
+    for (int keep : {0,1,5,2}) {
+        CHECK(request());
+        CHECK(ids.size()==5 && conf.size()==5 && conf[1]==.9f && !a.drafts_q && a.pos==expected);
+        int acc=-1,next=-1;
+        CHECK(a.verify(y,ids,0,1,1,0,45,21,acc,next,err));
+        expected+=keep+1;
+        CHECK(acc==keep && next==80+keep && a.pos==expected && a.part_pre.have);
+        y=next;
+    }
+    CHECK(a.part_pre_hits==3); // three piggybacked replies, no relay-generated drafts
+    CHECK(a.draft(y,ids,conf,err,0,1,1,0,45,21,5,.85f,0,0));
+    CHECK(ids.size()==2 && conf.size()==2 && a.part_pre_hits==4); // front re-applies tighter cut
+    CHECK(a.sample(0,1,1,0,45,21)==112 && a.part_pre.have);
+    CHECK(a.part_restore_check(0,a.restore(0),0));
+    CHECK(!a.part_pre.have && request() && a.part_pre_hits==4);
+    a.reset(); CHECK(a.sample(0,1,1,0,45,21)==100 && !a.part_pre.have);
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    CHECK((c.seeded==std::vector<int64_t>{1,3,9,12}));
+    CHECK(c.calls==7 && a.calls==0 && b.calls==0 && b.pos==0 && c.pos==0);
+}
+void dspark_failure(int fail) {
+    Stage a(0,true,"15,25",true), b(15,true,"15,25",true), c(25,false,"15,25",true);
+    c.fail_draft=fail;
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    std::vector<int> ids;
+    std::vector<float> conf;
+    std::string err;
+    if (fail<0) ++a.pos; // stale draft request
+    bool ok=a.draft(77,ids,conf,err,0,1,1,0,45,21,5,0,0,0);
+    if (fail==1) {
+        CHECK(ok);
+        int acc=-1,next=-1;
+        ok=a.verify(77,ids,0,1,1,0,45,21,acc,next,err);
+        CHECK(acc==-1);
+    }
+    CHECK(!ok && a.front_dead && !a.part_pre.have);
+    if (fail>=0) CHECK(err.find("synthetic DSpark failure")!=std::string::npos);
+    CHECK(!a.part_recover(0,true,err));
+    tb.join(); b.pc->close(); tc.join();
+}
+void dspark_guards() {
+    std::string err;
+    CHECK(!part::Chain().configure(nullptr,40,0,true,true,1,false,err,"1"));
+    CHECK(!part::Chain().configure("15,25",40,0,true,false,1,false,err,"1"));
+    CHECK(!part::Chain().configure("15,25",40,0,true,true,1,false,err,"0"));
+    Stage a(0,true,"15,25",true);
+    CHECK(!a.chain.draft_owner());
+    a.g.n_mtp=3; CHECK(!a.chain.draft_geometry(a.g));
+    a.g.n_mtp=0; a.g.d_targets[0]=24; CHECK(!a.chain.draft_geometry(a.g));
+    std::vector<int> slots;
+    for (int i=127;i>=0;--i) slots.push_back(i);
+    CHECK(part::Chain::draft_slots(128,128,-1,slots));
+    CHECK(!part::Chain::draft_slots(128,128,0,slots));
+    slots[2]=slots[1]; CHECK(!part::Chain::draft_slots(128,128,-1,slots));
+    slots[2]=-1; CHECK(!part::Chain::draft_slots(128,128,-1,slots));
+    for (int bad=0; bad<6; ++bad) {
+        part::Writer w;
+        w.put<int64_t>(bad==0 ? 99 : 12);
+        w.put<int32_t>(bad==1 ? 1000000000 : 1);
+        w.put<uint8_t>(bad==2);
+        w.put<int32_t>(bad==3 ? a.g.vocab : 89);
+        if (bad!=4) w.put<float>(bad==5 ? 1.1f : .9f);
+        part::Reader r(w.b); a.part_take_pre(r,77,12);
+        CHECK(r.bad && !a.part_pre.have);
+    }
+    for (int bad=0;bad<3;++bad) {
+        Stage b(15,true,"15,25",true), c(25,false,"15,25",bad!=0);
+        if (bad==1) c.chain.lookup=true;
+        if (bad==2) c.g.n_mtp=0;
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
+    }
+}
 void failure() {
     Stage a(0,true), b(15,true), c(30,false);
     c.fail_sample=true;
@@ -358,6 +463,16 @@ int main() {
         auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
     }
     suffix();
+    {
+        Stage a(0,true);
+        a.chain.dspark=true;
+        CHECK(!a.chain.set_image_token("129264",a.g.vocab,err));
+        CHECK(!a.chain.vision() && a.chain.version()==6);
+    }
+    dspark_guards();
+    dspark(false);
+    dspark(true);
+    for (int fail : {-1,0,1}) dspark_failure(fail);
     failure();
     {
         Stage b(15,true), c(30,false);
