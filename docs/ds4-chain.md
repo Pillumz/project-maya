@@ -47,6 +47,8 @@ Each stage owns one GPU and one pinned NUMA copy arena per local layer. The plan
 
 The existing heat policy uses the initial profile and recent window picks. A chunked prompt contributes to heat only with the separate `DS4_SETTLE_MS` setting. Each worker copies three matrices in each direction directly into its two spares. Only after stream completion can the next window switch both mappings. A rejected move keeps both old slots. See `ds4 adaptive:` in verbose logs for completed moves and rejection counts. This changes placement within the owning layer only. Expert IDs still come from the model router. CPU/GPU arithmetic and generated tokens can differ from a fixed run.
 
+With a Q8_0 embedding, the chain front can set `DS4_PIN_Q8_EMBED=1` to pin the complete original table and expand only requested rows. Both modes use the same Q8_0 decoder and BF16 rounding. For 129280 × 5120 values this saves 620544000 host bytes; count the conversion in prefill and generation timings.
+
 ## Replaying a placement
 
 With strict residency, chain mode and `--verbose`, capture the actual local ID masks separately for each stage after a successful run:

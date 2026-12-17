@@ -1577,6 +1577,7 @@ struct Model::Impl {
     }
 
     uint16_t* embed_pinned = nullptr;
+    uint8_t* embed_q8 = nullptr;   // optional chain front: original Q8_0 table pinned in full
     std::vector<float> freqs_win, freqs_comp;
     std::vector<std::unique_ptr<Pool>> pools;   // one per NUMA node, its workers on that node's cores
     std::vector<std::vector<int>> cores;        // each node's physical cores
@@ -5295,8 +5296,20 @@ struct Model::Impl {
                 err = "embed.weight: not a BF16 or exact finite F16 (or Q8_0, Q4_K, Q5_K, Q6_K) [vocab][dim] table";
                 return false;
             }
-            if (!halloc(embed_pinned, nv, err)) return false;
-            if (f16) {
+            const bool compact = chain.enabled() && tri_of(ds4_env("DS4_PIN_Q8_EMBED")) == 1;
+            if (compact && (!q8 || g.dim % 32)) {
+                err = "DS4_PIN_Q8_EMBED requires a Q8_0 embedding with whole blocks per row";
+                return false;
+            }
+            if (compact) {
+                if (!halloc(embed_q8, t->bytes, err)) return false;
+                if (!pk.read(*t, embed_q8)) {
+                    err = "embed.weight: pinned Q8_0 read failed";
+                    return false;
+                }
+                std::fprintf(stderr, "ds4: pinned Q8_0 embedding, %zu bytes saved\n", nv * 2 - (size_t) t->bytes);
+            } else if (!halloc(embed_pinned, nv, err)) return false;
+            else if (f16) {
                 // A pack may store originally BF16 embedding values in F16. Accept only an exact
                 // conversion: never silently round a genuinely higher-precision F16 embedding.
                 std::vector<uint16_t> row((size_t) g.dim);
@@ -5330,12 +5343,7 @@ struct Model::Impl {
                         for (size_t b = 0; b < (size_t) g.dim / 256; ++b)
                             (q4k ? q4k_values : q5k ? q5k_values : q6k_values)(row.data() + b * kb, v.data() + b * 256);
                     }
-                    for (size_t c = 0; c < (size_t) g.dim; ++c) {
-                        uint32_t u;
-                        std::memcpy(&u, &v[c], 4);
-                        u += 0x7fffu + ((u >> 16) & 1u);   // round to nearest even
-                        embed_pinned[r * g.dim + c] = (uint16_t) (u >> 16);
-                    }
+                    embed_bf16(embed_pinned + r * g.dim, v);
                 }
             } else if (!pk.read(*t, embed_pinned)) {
                 err = "embed.weight: read failed";
@@ -12307,10 +12315,27 @@ struct Model::Impl {
         if (!im.rows || r >= (int64_t) (im.rows->size() / (size_t) g.dim)) return nullptr;
         return im.rows->data() + (size_t) r * g.dim;
     }
+    static void embed_bf16(uint16_t* dst, const std::vector<float>& v) {
+        for (size_t c = 0; c < v.size(); ++c) {
+            uint32_t u;
+            std::memcpy(&u, &v[c], 4);
+            u += 0x7fffu + ((u >> 16) & 1u);   // round to nearest even, as at load
+            dst[c] = (uint16_t) (u >> 16);
+        }
+    }
+    // Callers immediately copy into a window or a chunk. A compact table uses
+    // the same dequantization and BF16 conversion as the full load, one row at a time.
+    const uint16_t* token_row(int tk) const {
+        if (!embed_q8) return embed_pinned + (size_t) tk * g.dim;
+        static thread_local std::vector<uint16_t> row;
+        row.resize((size_t) g.dim);
+        embed_bf16(row.data(), q8_values(embed_q8 + (size_t) tk * (g.dim / 32) * gg::kQ8Bytes, g.dim));
+        return row.data();
+    }
     // token tk's embedding row at position p: inside a picture's span, the picture's
     const uint16_t* emb_row(int64_t p, int tk) const {
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
-        return r != nullptr ? r : embed_pinned + (size_t) tk * g.dim;
+        return r != nullptr ? r : token_row(tk);
     }
     bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
@@ -19713,7 +19738,7 @@ struct Model::Impl {
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
-        for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+        for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, token_row(tk[t]), (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, T, d.h, D, H, d.st);
         init_pre(d.pre, T, d.st);
@@ -20030,7 +20055,7 @@ struct Model::Impl {
             }
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
-        for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
+        for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, token_row(tk[r]), (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
@@ -27414,7 +27439,7 @@ struct Model::Impl {
         }
         st.engram_ms += now_ms() - te;
         for (int t = 0; t < T; ++t)
-            std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tv[t] * D, (size_t) D * 2);
+            std::memcpy(h_emb + (size_t) t * D, token_row(tv[t]), (size_t) D * 2);
         plan_window(0, T, wp);
         prof_window = false;
         n_logits = T;
@@ -27613,7 +27638,7 @@ struct Model::Impl {
         st.engram_ms += now_ms() - te;
         const int D = g.dim;
         for (int t = 0; t < T; ++t)
-            std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+            std::memcpy(h_emb + (size_t) t * D, token_row(tk[t]), (size_t) D * 2);
         plan_window(0, T, wp);
         if (helper_n > 0 && wp.async) helper_window(T, wp);
         prof_clear(false);   // (a step that failed midway leaves its marks: they would chain onto this one's)
