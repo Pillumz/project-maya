@@ -251,6 +251,14 @@ int main() {
         relay.L[35].ik_src=1; // a source read only after both cuts
         CHECK(relay.part_keep_source(1));
     }
+    {
+        Stage front(0,true,"13,24"), relay(13,true,"13,24"), tail(24,false,"13,24");
+        for (int j=0; j<4; ++j) {
+            CHECK(front.part_keep_source(j)==(j<2));
+            CHECK(relay.part_keep_source(j)==(j>=1)); // layer 13 still reads source 8
+            CHECK(tail.part_keep_source(j)==(j==3));
+        }
+    }
     exercise();
     suffix();
     failure();

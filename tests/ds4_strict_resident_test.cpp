@@ -40,6 +40,22 @@ int main() {
             CHECK(!d::read_placement(in, 14, 16, 4, masks));
         }
     }
+    {
+        CHECK(d::cold_stage_ok(3, false, true, false));
+        CHECK(!d::cold_stage_ok(2, false, true, false));
+        CHECK(!d::cold_stage_ok(3, true, true, false));
+        CHECK(!d::cold_stage_ok(3, false, false, false));
+        CHECK(!d::cold_stage_ok(3, false, true, true));
+        d::ColdBudget b;
+        CHECK(!b.add(1024, true) && !b.add(0, false));
+        CHECK(b.add(b.limit - 1, false) && b.add(1, false));
+        CHECK(!b.add(1, false) && b.count == 2 && b.bytes == b.limit);
+        std::vector<std::string> masks;
+        std::istringstream valid("24 SRRS\n25 RRRR\n"), invalid("24 GRRS\n25 RRRR\n"), strict("24 SRRS\n25 RRRR\n");
+        CHECK(d::read_placement(valid, 24, 26, 4, masks, true) && masks[24] == "SRRS");
+        CHECK(!d::read_placement(invalid, 24, 26, 4, masks, true));
+        CHECK(!d::read_placement(strict, 24, 26, 4, masks));
+    }
     {   // the switch itself: unset / empty off, else its value != 0
         CHECK(!d::strict_resident_on(nullptr));
         CHECK(!d::strict_resident_on(""));

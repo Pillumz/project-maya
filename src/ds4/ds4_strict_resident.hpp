@@ -29,14 +29,15 @@ inline bool strict_resident_on(const char* v) {
 
 // A stage-local placement record: one row per layer in ascending order. The column is the expert ID.
 // Require the full range and reject trailing records, including a plan from a stage with a different cut.
-inline bool read_placement(std::istream& in, int lo, int hi, int experts, std::vector<std::string>& masks) {
+inline bool read_placement(std::istream& in, int lo, int hi, int experts, std::vector<std::string>& masks,
+                           bool cold = false) {
     if (lo < 0 || hi <= lo || experts <= 0) return false;
     std::vector<std::string> parsed((size_t) hi);
     for (int il = lo; il < hi; ++il) {
         std::string row;
         const std::string prefix = std::to_string(il) + " ";
         if (!std::getline(in, row) || row.size() != prefix.size() + (size_t) experts ||
-            row.compare(0, prefix.size(), prefix) != 0 || row.find_first_not_of("GR", prefix.size()) != std::string::npos)
+            row.compare(0, prefix.size(), prefix) != 0 || row.find_first_not_of(cold ? "RS" : "GR", prefix.size()) != std::string::npos)
             return false;
         parsed[(size_t) il] = row.substr(prefix.size());
     }
@@ -44,6 +45,23 @@ inline bool read_placement(std::istream& in, int lo, int hi, int experts, std::v
     masks.swap(parsed);
     return true;
 }
+
+// Explicit file ownership is a separate policy. Never quietly extend a strict run.
+inline bool cold_stage_ok(int stage, bool strict, bool adapt, bool replay) {
+    return stage == 3 && !strict && adapt && !replay;
+}
+
+struct ColdBudget {
+    static constexpr uint64_t limit = uint64_t{4} << 30;
+    uint64_t bytes = 0;
+    size_t count = 0;
+    bool add(uint64_t n, bool occupied) {
+        if (occupied || !n || n > limit - bytes) return false;
+        bytes += n;
+        ++count;
+        return true;
+    }
+};
 
 /// The start-up settings strict residency requires (ds4_model.cu fills them from the environment and the options).
 struct StrictResidentConfig {

@@ -2230,6 +2230,10 @@ struct Model::Impl {
         if (resident_adapt && o.verbose)
             std::fprintf(stderr, "ds4 adaptive: stage=%d request swaps=%lld rejected=%lld pending=%d\n",
                          chain.stage, (long long) st.swaps, resident_rejected, sw_inflight);
+        if (!cold_mask.empty())
+            std::fprintf(stderr, "ds4 SSD: request cpu=%llu flow=%llu cpu_bytes=%llu flow_bytes=%llu\n",
+                         (unsigned long long) cold_cpu.load(), (unsigned long long) cold_flow.load(),
+                         (unsigned long long) cold_cpu_bytes.load(), (unsigned long long) cold_flow_bytes.load());
         // A part server bypasses the HTTP request loop's profile save. Snapshot completed requests only.
         if (part_srv && chain.enabled() && !o.profile_out.empty()) save_profile();
         late_check(false);   // (#1026: what the requests before allocated after the plan - their restore points ...)
@@ -5425,9 +5429,9 @@ struct Model::Impl {
                 char* end = nullptr;
                 const long port = std::strtol(v, &end, 10);
                 const Tensor* t = pk.get("layers.14.engram.embed.weight");
-                if (port < 1 || port > 65535 || *end || !chain.relay() || part_lo != 14 || !pk.gguf ||
+                if (port < 1 || port > 65535 || *end || !chain.relay() || part_lo > 14 || part_hi <= 14 || !pk.gguf ||
                     eg_io.ram_only() || !t || t->dtype != "Q5_K" || pk.eg_hd != 256) {
-                    err = "remote Engram needs a DS4 chain relay starting at layer 14 and Q5_K rows of 256";
+                    err = "remote Engram needs a DS4 chain relay owning layer 14 and Q5_K rows of 256";
                     return false;
                 }
                 eg_io.remote_rows = [port, t](EgBatch& b, int first, int last) {
@@ -7274,6 +7278,7 @@ struct Model::Impl {
             sb += flow_region(r);
         }
         it.left.store(in_ram && copy_mode ? 3 * NH : 3, std::memory_order_relaxed);
+        if (!cold_mask.empty() && !in_ram && !hit && !from_helper) cold_access(l, e, true);
         ++(in_ram ? c.it_ram : hit ? c.it_lc : from_helper ? c.it_helper : c.it_file);
     }
     // the likely experts of (chunk k, layer il) for T tokens, first in its stream: the CPU lane's experts whose chance
@@ -7309,6 +7314,7 @@ struct Model::Impl {
         const bool early = c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
         for (int e : l.host_list) {
             if (!early) break;
+            if (cold_id(l.il, e)) continue;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
             const double q = p >= 1.0 ? 1.0 : 1.0 - std::exp(picks * std::log1p(-p));
             if (q >= spec_q && spec_q <= 1.0) cand.push_back({q, e});
@@ -9366,6 +9372,14 @@ struct Model::Impl {
             double sum = 0;
             for (int e = 0; e < l.n_exp; ++e) sum += p[e];
             for (int e = 0; e < l.n_exp; ++e) {
+                if (cold_id(l.il, e)) {
+                    const auto n = mx_part_bytes(l, 0) + mx_part_bytes(l, 1) + mx_part_bytes(l, 2);
+                    if (!cold_budget.add(n, l.slot[e] >= 0 || helper_owned(l, e))) {
+                        err = "MAYA_DS4_SSD_ALLOWLIST: exceeds 4 GiB or overlaps a GPU expert";
+                        return false;
+                    }
+                    continue;   // never copy or warm these experts
+                }
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) {   // (the helper's: in its pool)
                     for (int r = 0; r < 3; ++r)
                         os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
@@ -9373,6 +9387,10 @@ struct Model::Impl {
                     warm.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
                 }
             }
+        }
+        if (!cold_mask.empty()) {
+            if (!cold_budget.count) { err = "MAYA_DS4_SSD_ALLOWLIST: empty"; return false; }
+            std::fprintf(stderr, "ds4 SSD: experts=%zu bytes=%llu\n", cold_budget.count, (unsigned long long) cold_budget.bytes);
         }
         std::stable_sort(warm.begin(), warm.end(), [](const Warm& a, const Warm& b) { return a.share > b.share; });
         // layer-fair: a token crosses EVERY layer, so greedy over the global order - which can leave a colder
@@ -9741,11 +9759,41 @@ struct Model::Impl {
     // fallback) and requires --mmap-experts off, fixed or adaptive placement, no RAM store, no copy swap, no RAM tier and
     // pinning on; the state is verified after the load's pinning (strict_resident_verify).  Unset: none of it.
     static bool strict_resident() {
-        return strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT"));
+        // Both policies require the pinning, lending and swap guards. Only the
+        // explicit SSD policy may exclude listed IDs from the copy inventory.
+        return strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT")) || std::getenv("MAYA_DS4_SSD_ALLOWLIST");
     }
     const bool resident_adapt = strict_resident_on(std::getenv("MAYA_DS4_STRICT_ADAPT"));
+    std::vector<std::string> cold_mask;
+    ColdBudget cold_budget;
+    std::atomic<uint64_t> cold_cpu{0}, cold_flow{0}, cold_cpu_bytes{0}, cold_flow_bytes{0};
+    bool cold_id(int il, int e) const {
+        return (size_t) il < cold_mask.size() && (size_t) e < cold_mask[il].size() && cold_mask[il][e] == 'S';
+    }
+    void cold_access(const Layer& l, int e, bool flow) {
+        if (!cold_id(l.il, e)) {
+            std::fprintf(stderr, "ds4: unlisted SSD access layer=%d expert=%d; stopping\n", l.il, e);
+            std::abort();
+        }
+        (flow ? cold_flow : cold_cpu).fetch_add(1, std::memory_order_relaxed);
+        (flow ? cold_flow_bytes : cold_cpu_bytes).fetch_add(mx_part_bytes(l, 0) + mx_part_bytes(l, 1) + mx_part_bytes(l, 2),
+                                                          std::memory_order_relaxed);
+    }
     long long resident_rejected = 0;
     bool strict_resident_preflight(std::string& err) {
+        if (const char* path = std::getenv("MAYA_DS4_SSD_ALLOWLIST")) {
+            if (!cold_stage_ok(chain.stage, strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT")),
+                               resident_adapt, std::getenv("MAYA_DS4_INITIAL_PLACEMENT") != nullptr)) {
+                err = "MAYA_DS4_SSD_ALLOWLIST needs an adaptive tail without strict-all or placement replay";
+                return false;
+            }
+            std::ifstream in(path);
+            if (!read_placement(in, part_lo, part_hi, g.n_exp, cold_mask, true)) {
+                err = "MAYA_DS4_SSD_ALLOWLIST: invalid local R/S masks";
+                return false;
+            }
+            ahead_mode = 0;   // demand only, no predicted disk reads
+        }
         if (!resident_adapt && std::getenv("MAYA_DS4_INITIAL_PLACEMENT")) {
             err = "MAYA_DS4_INITIAL_PLACEMENT requires MAYA_DS4_STRICT_ADAPT";
             return false;
@@ -9772,13 +9820,18 @@ struct Model::Impl {
             err = "MAYA_DS4_STRICT_RESIDENT: " + why;
             return false;
         }
-        std::fprintf(stderr, "ds4: strict resident: require pinned copies, no VRAM lending to prompts\n");
+        if (cold_mask.empty()) std::fprintf(stderr, "ds4: strict resident: require pinned copies, no VRAM lending to prompts\n");
+        else std::fprintf(stderr, "ds4: explicit SSD tail, pinned copies for all remaining CPU experts\n");
         return true;
     }
     // After the load's pinning (cp_pin, in either order): every CPU-lane expert has its local copy and every chunk
     // holding those copies is pinned for CUDA. An all-VRAM run needs no copies.
     bool strict_resident_verify(std::string& err) {
         if (!strict_resident()) return true;
+        if (!cold_mask.empty() && !cold_budget.count) {
+            err = "MAYA_DS4_SSD_ALLOWLIST: no cold inventory verified";
+            return false;
+        }
         if (resident_adapt && (devs.size() != 1 || groups.size() != 1 || NH != 1 || !copy_mode || !cp_dma ||
                                ln_one || ln_land || ln_win || ln_zc || !flow_copy_dma || !tab_bufs())) {
             err = "strict adaptation requires one GPU, one pinned NUMA part, DS4_STREAM=0, DS4_FLOW_COPY_DMA=1 and table buffers";
@@ -9809,7 +9862,7 @@ struct Model::Impl {
                 std::vector<char> slots((size_t) l.n_slots, 0);
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int gslot = l.slot[e], rslot = l.ram[e];
-                    if ((gslot >= 0) == (rslot >= 0) ||
+                    if ((int) (gslot >= 0) + (int) (rslot >= 0) + (int) cold_id(l.il, e) != 1 ||
                         (gslot >= 0 && (gslot >= l.n_slots || gslot == l.spare_vram || slots[gslot]++)) ||
                         (rslot >= 0 && ((size_t) rslot >= owned.size() || owned[rslot]++))) {
                         err = "strict adaptation: missing or aliased expert slot";
@@ -9823,6 +9876,7 @@ struct Model::Impl {
                     err = "strict resident: helper GPU ownership is unsupported";
                     return false;
                 }
+                if (cold_id(l.il, e)) continue;
                 ++t.cpu;
                 t.cpu_bytes += (double) l.blob;
                 if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
@@ -9871,7 +9925,7 @@ struct Model::Impl {
             for (const Layer& l : L) {
                 if (away(l.il)) continue;
                 std::string mask;
-                for (int e = 0; e < l.n_exp; ++e) mask += l.slot[(size_t) e] >= 0 ? 'G' : 'R';
+                for (int e = 0; e < l.n_exp; ++e) mask += l.slot[(size_t) e] >= 0 ? 'G' : cold_id(l.il, e) ? 'S' : 'R';
                 if (!fixed_placement.empty() && mask != fixed_placement[(size_t) l.il]) {
                     err = "MAYA_DS4_PLACEMENT: actual placement differs at layer " + std::to_string(l.il);
                     return false;
@@ -12632,6 +12686,9 @@ struct Model::Impl {
     // number of entries take it, and each job its band of h straight into the down's int8 input.
     // (ord: the order the entries are computed in - their slots, so the sums, stay the same; null: as they are)
     void cpu_experts_mx(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
+        if (!cold_mask.empty())
+            for (const Ent& en : ents)
+                if (l.ram.empty() || l.ram[en.e] < 0) cold_access(l, en.e, false);
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);   // (DS4_LANE_PARITY: the device's bits)
         const bool mx_gu = gg::expert_type(l.lay, 0) == gg::kTypeMXFP4, mx_d = gg::expert_type(l.lay, 2) == gg::kTypeMXFP4;
         if (!mx_gu && !mx_d) return cpu_experts_iq(l, x, ents, ldx, ord);
@@ -14571,6 +14628,7 @@ struct Model::Impl {
             hits.swap(l.cpu_hits);
             int best = -1, vin = -1;
             for (int e : hits) {
+                if (cold_id(l.il, e)) continue;   // only the two pinned tiers exchange slots
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can

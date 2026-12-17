@@ -49,6 +49,19 @@ The existing heat policy uses the initial profile and recent window picks. A chu
 
 With a Q8_0 embedding, the chain front can set `DS4_PIN_Q8_EMBED=1` to pin the complete original table and expand only requested rows. Both modes use the same Q8_0 decoder and BF16 rounding. For 129280 × 5120 values this saves 620544000 host bytes; count the conversion in prefill and generation timings.
 
+## Explicit SSD tail (experimental)
+
+Only the tail may opt into a local SSD allowlist. Keep the other stages strict. The relay can start at 13 if it owns Engram layer 14. A 13/11/16 split uses cuts 13,24; activation source 8 crosses the first cut for layer 13. Use the adaptive settings above on all three stages, and on the tail only:
+
+```sh
+unset MAYA_DS4_STRICT_RESIDENT MAYA_DS4_INITIAL_PLACEMENT MAYA_DS4_PLACEMENT
+export MAYA_DS4_SSD_ALLOWLIST="$PWD/cold13.plan" DS4_AHEAD=0
+```
+
+Keep `DS4_REQUIRE_ALL_RAM=1`: it applies to the entire remaining copy inventory. In the plan each line is a layer number, a space and one R (resident) or S (SSD) per expert, in ascending ID order. Include the entire local range once. Pin the plan digest in the launcher. Startup rejects a GPU collision, an empty selection or more than 4 GiB of actual matrix data. A conflicting strict-all flag, non-tail stage or replay fails closed. Logged placement rows contain G, R and S. Only G and R participate in adaptive exchanges. The number of S entries is independent of free memory.
+
+The tail omits the S entries from initial copying, warm-up and predictive fetch. The CPU lane reads selected matrices through the file mapping. Chunked prefill uses the existing file staging path. Page cache hits are possible. The cumulative `ds4 SSD: request` counters cover CPU entries and prompt file items up to the next request boundary; bytes are logical matrix lengths. Compare those to physical process I/O and the flow logs. Wrapped pread alone misses mapped reads. Keep cgroup swap disabled and enforce the same runtime pressure and temperature guards.
+
 ## Replaying a placement
 
 With strict residency, chain mode and `--verbose`, capture the actual local ID masks separately for each stage after a successful run:
