@@ -73,6 +73,18 @@ The trusted server must send the token position `shared=N` just before the first
 
 For a hit, the supplied length and every prefix ID must match on every stage. A longer live match wins. The front waits for both downstream acknowledgements before proceeding; a mismatch within the chain, broken link or failed copy aborts the chain, never a local fallback. Verify A→unrelated B→A with a changed user turn and a one-token negative control inside the prefix. Compare the per-stage `prefix=keep` / `prefix=take` counts and sizes, the front's PP/DONE reuse count and generated token IDs. For a zero-reuse control, the engine's native `GEN ... cold=1` bypasses lookup and capture without evicting the snapshot; HTTP clients need a trusted server mapping or a fresh baseline. Keep acquisition, restore and cold timings separate.
 
+## Combined DSpark + shared prefix (text-only v9 pilot)
+
+Use the v6 pack, residency and draft guards above (three MTP blocks on the tail only), plus the trusted v7/v8 `shared=N` boundary and 384 MiB per-stage RAM allowance. Set **all three** on every stage:
+
+```sh
+export MAYA_DS4_CHAIN_DSPARK=1 MAYA_DS4_CHAIN_PREFIX=1 MAYA_DS4_CHAIN_DSPARK_PREFIX=1
+```
+
+Pass `--dspark on --suffix-draft 0 --vision off --parallel 1` everywhere. Leave `MAYA_DS4_CHAIN_IMAGE_TOKEN` unset; no ablation. The extra opt-in is mandatory. Both links negotiate v9, never v6 or v7/v8. Use chunks of at least 256 rows or turn chunks off. V9 disables prompt skipping, ensures the final chunk supplies the complete 128-row window (or the entire shorter input), and runs the prompt's final token separately so the preceding checkpoint includes the correct MTP rings.
+
+A prefix transaction includes the tail's three committed rings, not precomputed proposals. It clears pending drafts and their arguments on every stage. Verify a cold control, A→B→A with a changed user turn, ordinary multi-turn checkpoint reuse, partial and full acceptance, and a downstream failure. Compare target output and per-stage prefix counts before interpreting speed. For rollback to v6 remove both prefix flags on all three stages and restart. For v7/v8 remove both DSpark flags, restore non-drafter packs, set `--dspark none` and restart.
+
 ## Adaptive residency (experimental)
 
 For a strict GGUF chain, remove `--no-expert-cache` on each participating stage, keep the other strict settings and use:
