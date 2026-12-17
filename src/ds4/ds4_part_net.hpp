@@ -33,6 +33,8 @@ enum Op : uint32_t {
     kBye = 18,
     kShm = 19,       // a front on the part's own PC: the name and size of the shared memory its chunks' rows go through
     kChunkShm = 20,  // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
+    kPrefixKeep = 21,  // v7/v8 only: exact shared token IDs, never model state
+    kPrefixTake = 22,
     kReply = 100,
 };
 

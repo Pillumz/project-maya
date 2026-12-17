@@ -956,7 +956,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // rows did).  A conversation is taken back for a prompt whose pictures are the same at the same places; another
     // picture, or the same one elsewhere, shares no state past that place.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
-    const bool slot_keep =
+    using PrefixUse = maya::ds4::ChainPrefix::Use;
+    const bool chain_prefix = m.chain_prefix_enabled();
+    const bool slot_keep = !chain_prefix &&
         std::getenv("MAYA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("MAYA_DS4_SLOT_KEEP")) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("MAYA_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("MAYA_DS4_SLOT_MIN", 1024));
@@ -1317,7 +1319,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     std::vector<Prefix> prefixes;
     uint64_t prefix_clock = 0;
-    const int prefix_max = m.marks_cap() > 0 ? std::max(0, (int) env_num("MAYA_DS4_PREFIX_KEEP", 2)) : 0;
+    const int prefix_max = !chain_prefix && m.marks_cap() > 0 ? std::max(0, (int) env_num("MAYA_DS4_PREFIX_KEEP", 2)) : 0;
     const uint64_t prefix_budget = (uint64_t) (std::max(0.0, env_num("MAYA_DS4_PREFIX_GB", 2)) * 1073741824.0);
     const size_t prefix_min = (size_t) std::max(1.0, env_num("MAYA_DS4_PREFIX_MIN", 1024));
     // the longest kept start the prompt begins with, past `floor` tokens and short of its last token (none: -1)
@@ -1625,6 +1627,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return false;
             }
         }
+        const auto chain_use = m.chain_prefix_plan(r.ids, r.shared, r.cold);
         const auto& st = m.tokens();
         const size_t n_state = st.size();
         size_t c = 0;
@@ -1723,9 +1726,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 for (const Pic& q : pics) pic = pic || (size_t) q.start < t.size();
                 seen(k, t.size(), share && k == t.size() && t.size() + 1 <= n && !pic ? t.size() : 0, "prefix");
             }
+            if (chain_use == PrefixUse::take)
+                seen((size_t) r.shared, (size_t) r.shared, (size_t) r.shared, "chain_prefix");
             rc.ms = now_ms() - rc_t0;
         }
-        if (in_place && !slot_covers_more) {
+        const bool chain_covers_more = chain_use == PrefixUse::take && (size_t) r.shared > n_state;
+        if (in_place && !slot_covers_more && !chain_covers_more) {
             from = n_state;
             continued = true;
             rc_from = "state";
@@ -1750,6 +1756,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 from = back;
                 continued = whole;
                 rc_from = "slot";
+            } else if (chain_use == PrefixUse::take && r.shared > rs) {
+                std::string failure;
+                if (!m.chain_prefix_exchange(chain_use, r.ids, r.shared, failure)) {
+                    std::printf("ERR%s %s\n", tag.c_str(), failure.c_str());
+                    end_note();
+                    std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
+                    std::fflush(stdout);
+                    return false;
+                }
+                from = (size_t) r.shared;
+                held.clear();
+                rc_from = "chain_prefix";
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 held.clear();
@@ -1860,6 +1878,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         P.tail_at = -1;
         P.ms_main = P.ms_tail = 0.0;
         P.tail_batched = false;
+        // The chain pilot takes just the server's exact shared= cut. Never
+        // coalesce it with a near mark, batch past it or snapshot a user turn.
+        if (chain_prefix) {
+            if (!from && chain_use == PrefixUse::keep) cuts.push_back({r.shared, true});
+            P.next_cut = 0;
+            return true;
+        }
         // the tail point (tail=): only where the read reaches it, and - once two reads measured it - where its run
         // costs no more than reading its tokens again (TailCost: most experts outside VRAM make it a whole pass)
         std::vector<int64_t> asked = r.marks;
@@ -1944,8 +1969,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const size_t rest = total - P.done;
             // (not past a shared start a read from token 0 reaches first: the read stops there, and its state is kept
             //  apart for new conversations - prefix_keep keeps the state the model holds then)
-            const bool start_kept = prefix_max > 0 && P.from == 0 && P.next_cut == 0 && P.next_cut < P.cuts.size() &&
-                                    P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min;
+            const bool start_kept = chain_prefix || (prefix_max > 0 && P.from == 0 && P.next_cut == 0 &&
+                                    P.next_cut < P.cuts.size() && P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min);
             if (P.next_cut < P.cuts.size() && !last_window && !start_kept && rest <= (size_t) m.feed_unit() &&
                 rest <= piece - (P.done - start)) {
                 std::vector<int64_t> rel;
@@ -2009,12 +2034,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             beat();
             if (ok && P.next_cut < P.cuts.size() && P.done == (size_t) P.cuts[P.next_cut].pos) {
                 const bool sh = P.cuts[P.next_cut].shared;
-                m.mark(sh);
-                // (a shared start read from token 0 with no stop before it: the state a cold read keeps there - kept
-                //  apart for new conversations, #607)
-                bool pic = false;
-                for (const Pic& q : P.pics) pic = pic || (size_t) q.start < P.done;
-                if (sh && P.from == 0 && P.next_cut == 0 && !pic) prefix_keep();
+                if (chain_prefix) {
+                    ok = m.chain_prefix_exchange(PrefixUse::keep, r.ids, r.shared, err);
+                } else {
+                    m.mark(sh);
+                    // (a shared start read from token 0 with no stop before it: the state a cold read keeps there - kept
+                    //  apart for new conversations, #607)
+                    bool pic = false;
+                    for (const Pic& q : P.pics) pic = pic || (size_t) q.start < P.done;
+                    if (sh && P.from == 0 && P.next_cut == 0 && !pic) prefix_keep();
+                }
                 ++P.next_cut;
             }
             if (ok && (P.done >= P.next_pp || P.done == total)) {

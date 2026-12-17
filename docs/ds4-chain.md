@@ -35,6 +35,14 @@ Strict residency rejects partial CPU copies, missing CUDA registrations, helper-
 
 Use `--suffix-draft 0` on all three stages for the v2 baseline. For speculative prompt lookup use the same positive value (e.g. 3) on all stages. This selects v3, which reserves rollback buffers and rejects peers without verification support. The front proposes continuations from matching suffixes already in the conversation. Each stage runs its own layers over the proposed window. The tail verifies and returns the accepted prefix length and next token; the relay and front roll back rejected positions. Collect the `prompt lookup:` diagnostics and time complete tasks. DSpark proposals remain disabled.
 
+## Shared system/tools prefix (text-only pilot)
+
+Set `MAYA_DS4_CHAIN_PREFIX=1` on **all three** single-GPU stages, with `--vision off --parallel 1 --dspark none` and no ablation. Use `--suffix-draft 0` (v7) or the same positive value such as `--suffix-draft 5` (v8) everywhere. Mixed protocols fail at hello. Start all stages afresh after a disconnect. Unset the flag and restart all stages to return to v2/v3.
+
+The trusted server must send the token position `shared=N` just before the first user turn (system/tools only). Enable its `MAYA_DS4_RESTORE_POINTS=1` and set `MAYA_DS4_RESTORE_TAIL=0`; omit `shared` when that boundary is not known. Do not pass client-supplied offsets. The engine ignores extra marks and tail cuts in this mode and disables ordinary prefix and disk slots. It keeps normal live conversation checkpoints. The first eligible text read **from zero** stops at that boundary (1024 ≤ N ≤ 262144, N shorter than the prompt). Each stage saves its own rings, compressor state, local/forwarded source rows and token history in RAM only. Reserve 384 MiB per stage: a 368 MiB serialized state cap plus IDs and temporary buffers. If any stage exceeds the cap, none saves. The snapshot survives conversation resets; other starts do not replace it.
+
+For a hit, the supplied length and every prefix ID must match on every stage. A longer live match wins. The front waits for both downstream acknowledgements before proceeding; a mismatch within the chain, broken link or failed copy aborts the chain, never a local fallback. Verify A→unrelated B→A with a changed user turn and a one-token negative control inside the prefix. Compare the per-stage `prefix=keep` / `prefix=take` counts and sizes, the front's PP/DONE reuse count and generated token IDs. For a zero-reuse control, the engine's native `GEN ... cold=1` bypasses lookup and capture without evicting the snapshot; HTTP clients need a trusted server mapping or a fresh baseline. Keep acquisition, restore and cold timings separate.
+
 ## Adaptive residency (experimental)
 
 For a strict GGUF chain, remove `--no-expert-cache` on each participating stage, keep the other strict settings and use:

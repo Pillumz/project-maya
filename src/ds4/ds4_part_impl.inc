@@ -14,6 +14,7 @@
 // A relay receives exactly as a part does, then runs the same front path on its own output.
 // The reader exclusively receives upstream frames; pc and its sender belong to the downstream link.
 part::Chain chain;
+ChainPrefix shared_start;   // survives conversation reset, never a new chain
 part::Conn upstream;
 int part_lo = 0, part_hi = 1 << 30;   // the trunk layers this process runs now (a front with a live link: [0, K))
 bool part_srv = false;                // this process is a part server
@@ -605,6 +606,50 @@ bool part_restore_check(int64_t limit, bool here, int64_t here_pos) {
     }
     return true;
 }
+// Synchronous tail-first commit. A receiver validates the exact IDs against its
+// own state before forwarding; no next window can run until all three agree.
+// Zero is a clean refusal to keep an oversize snapshot, before any stage saves.
+// All other failures are fatal: a stage may already have changed its live KV.
+bool part_prefix(uint32_t op, const void* ids, int64_t n, int64_t& ack) {
+    const bool keep = op == part::kPrefixKeep;
+    if (!chain.prefix || (!keep && op != part::kPrefixTake) || !ChainPrefix::valid(n) ||
+        n >= o.max_context || !ids) return false;
+    const size_t bytes = (size_t) n * sizeof(int32_t);
+    const auto& check = keep ? toks : shared_start.ids;
+    if (check.size() != (size_t) n || std::memcmp(check.data(), ids, bytes)) return false;
+    ack = 0;
+    if (keep) {
+        // At the first cut of a fresh prompt there cannot be an earlier
+        // checkpoint, a user turn, a picture or a second copy of the state.
+        if (pos != n || !shared_start.ids.empty() || !slot_checks().empty()) return false;
+        if (slot_bytes(0) > ChainPrefix::max_bytes) return true;
+    }
+    std::string e;
+    if (chain.stage != 3) {
+        part::Writer w;
+        w.put<int64_t>(n);
+        std::vector<uint8_t> reply;
+        if (!part_send(op, w, ids, bytes) || !part_reply(reply, e)) return false;
+        part::Reader r(reply);
+        const int32_t status = r.get<int32_t>();
+        const int64_t peer = r.get<int64_t>();
+        if (r.bad || r.at != r.n || status != 0) return false;
+        if (keep && peer == 0) return true;
+        if (peer != n) return false;
+    }
+    auto& state = shared_start.state;
+    if (keep) {
+        if (!slot_save(state, e, {}) || state.capacity() > ChainPrefix::max_bytes) return false;
+        shared_start.ids = toks;
+    } else {
+        if (!slot_load(state.data(), state.size(), n, e, nullptr) || pos != n || toks != shared_start.ids)
+            return false;
+    }
+    ack = n;
+    std::fprintf(stderr, "ds4 chain: stage=%d prefix=%s tokens=%lld bytes=%zu\n",
+                 chain.stage, keep ? "keep" : "take", (long long) n, state.size());
+    return true;
+}
 // the conversation's first keep tokens read again through every layer here (after the link failed); logits: the last
 // row's, for a sample
 bool part_recover(int64_t keep, bool logits, std::string& err) {
@@ -1040,6 +1085,10 @@ bool part_serve(int port, std::string& err) {
         prx_hold[1].reset();
         std::fprintf(stderr, "ds4 pool: front gone (%s)\n", why.c_str());
         std::fflush(stderr);
+        if (chain.prefix) {   // the snapshots and their protocol state belong to just this session
+            err = "shared-prefix chain disconnected; restart the chain";
+            return false;
+        }
         if (chain.relay() && !part_link()) {
             err = "chain relay lost its downstream link; restart the chain";
             return false;
@@ -1292,6 +1341,17 @@ std::string part_session() {
             if (chain.relay() && !part_restore_check(limit, b, pos)) ok = false, err = "chain restore mismatch";
             w.put<int32_t>(b ? 1 : 0);
             w.put<int64_t>(pos);
+            break;
+        }
+        case part::kPrefixKeep:
+        case part::kPrefixTake: {
+            reply = true;
+            const int64_t n = r.get<int64_t>();
+            const auto* ids = ChainPrefix::valid(n) ? r.bytes((size_t) n * sizeof(int32_t)) : nullptr;
+            int64_t ack = 0;
+            ok = fail.empty() && !r.bad && r.at == r.n && part_prefix(op, ids, n, ack);
+            if (!ok) err = "chain shared prefix mismatch or copy failed";
+            w.put<int64_t>(ack);
             break;
         }
         case part::kPin:

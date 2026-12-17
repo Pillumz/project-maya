@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_chain_prefix.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -435,6 +436,11 @@ public:
     bool pool_front() const;
     /// The front's link failed (MAYA_MIXED_FRONT): the engine ends after the request (broken() is true).
     bool pool_lost() const;
+    /// Opt-in text chain only. Unlike a normal slot this operation requires agreement from all three stages.
+    bool chain_prefix_enabled() const;
+    ChainPrefix::Use chain_prefix_plan(const std::vector<int>& prompt, int64_t shared, bool cold) const;
+    bool chain_prefix_exchange(ChainPrefix::Use use, const std::vector<int>& prompt, int64_t shared,
+                               std::string& err);
     /// --mixed-plan: how many of the trunk's first layers (weights and every expert) fit the free VRAM of the first
     /// visible GPU, beside the model's shared weights, reserve_mib and margin_gb (a long prompt's room); 0: none. msg
     /// says the numbers it went by.

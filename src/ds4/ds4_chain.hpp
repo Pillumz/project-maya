@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ds4_part_net.hpp"
+#include "ds4_chain_prefix.hpp"
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -11,8 +12,9 @@ namespace maya::ds4::part {
 struct Chain {
     int first = 0, second = 0, stage = 0;   // stages 1..3; 0 preserves the original two-peer protocol
     bool lookup = false;   // suffix lookup: all stages must reserve rollback buffers
+    bool prefix = false;   // v7/v8: one acknowledged RAM prefix across all three stages
     bool enabled() const { return stage != 0; }
-    uint32_t version() const { return enabled() ? (lookup ? 3u : 2u) : 1u; }
+    uint32_t version() const { return enabled() ? (prefix ? 7u : 2u) + (lookup ? 1u : 0u) : 1u; }
     bool relay() const { return stage == 2; }
     int end(int nl) const { return stage == 1 ? first : relay() ? second : nl; }
 
@@ -45,6 +47,17 @@ struct Chain {
             err = "MAYA_DS4_CHAIN disagrees with --part-from or --remote-part";
             return false;
         }
+        return true;
+    }
+
+    bool configure_prefix(const char* setting, bool vision, bool ablation, std::string& err) {
+        prefix = false;
+        if (!setting || std::strcmp(setting, "0") == 0) return true;
+        if (std::strcmp(setting, "1") || !enabled() || vision || ablation) {
+            err = "MAYA_DS4_CHAIN_PREFIX=1 requires a text chain, --vision off and no ablation";
+            return false;
+        }
+        prefix = true;
         return true;
     }
 
@@ -81,10 +94,12 @@ struct Chain {
         w.put<int32_t>(first);
         w.put<int32_t>(second);
         w.put<int32_t>(stage);
+        if (prefix) w.put<uint32_t>(version());   // require an explicit v7/v8 acknowledgement
     }
     bool matches(Reader& r, int direction) const {
         if (!enabled()) return true;
         const int a = r.get<int32_t>(), b = r.get<int32_t>(), peer = r.get<int32_t>();
+        if (prefix && r.get<uint32_t>() != version()) return false;
         return !r.bad && a == first && b == second && peer == stage + direction;
     }
 };
