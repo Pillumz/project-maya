@@ -4877,11 +4877,14 @@ struct Model::Impl {
         // an 8 GB card: 8.46 GB of dense weights).  A device with layers of a tensor parallel group holds a part of
         // them, so only the devices whose layers are whole are checked.
         for (size_t di = 0; di < devs.size(); ++di) {
-            double need = di == (size_t) head_dev ? (double) head_b : 0.0;
+            // A chain front or relay owns no output projection. Match the load below:
+            // charging remote layers here can silently consume the desktop reserve.
+            const bool has_head = di == (size_t) head_dev && !(chain.enabled() && front_only);
+            double need = has_head ? (double) head_b : 0.0;
             int first = -1, last = -1;
             bool whole = true;
             for (const Layer& l : L) {
-                if (l.dev != (int) di) continue;
+                if (l.dev != (int) di || (chain.enabled() && away(l.il))) continue;
                 whole = whole && groups[(size_t) l.grp].mem.size() == 1;
                 need += (double) l.dense_bytes;
                 if (!l.mtp) {
@@ -4912,8 +4915,8 @@ struct Model::Impl {
                           d.id, (double) d.free0 / 1e9, (double) d.total / 1e9,
                           first < 0 ? "the drafter"
                                     : ("layers " + std::to_string(first) + "-" + std::to_string(last)).c_str(),
-                          di == (size_t) head_dev ? " and the head" : "", need / 1e9,
-                          di == (size_t) head_dev ? ", the output head" : "",
+                          has_head ? " and the head" : "", need / 1e9,
+                          has_head ? ", the output head" : "",
                           (devs.size() == 1 ? "a GPU with about " +
                                                   std::to_string((int) std::ceil((need + 2.5e9) / 1e9)) +
                                                   " GB of VRAM or more"
