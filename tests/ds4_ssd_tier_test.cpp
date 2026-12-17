@@ -11,7 +11,9 @@ int main() {
     CHECK(ssd_tier_limit(3) == (4ull << 30));
     CHECK(ssd_tier_limit(1, "4096") == (4ull << 30) && ssd_tier_limit(2, "3072") == (3ull << 30));
     CHECK(!ssd_tier_limit(0, "1") && ssd_tier_limit(3, "1") == (1ull << 20));
-    for (const char* bad : {"", "no", "0", "1.2", " 4", "-3", "4097", "99999999999999999999"})
+    CHECK(ssd_tier_limit(1, "6144") == (6ull << 30) && ssd_tier_limit(2, "5120") == (5ull << 30));
+    CHECK(!ssd_tier_limit(3, "4097") && !ssd_tier_limit(2, "6145"));
+    for (const char* bad : {"", "no", "0", "1.2", " 4", "-3", "6145", "99999999999999999999"})
         CHECK(!ssd_tier_limit(1, bad));
     for (int bits = 0; bits < 32; ++bits) {
         CHECK(ssd_tier_allowed(2, bits & 1, bits & 2, bits & 4, bits & 8, bits & 16) == (bits == 2));

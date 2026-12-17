@@ -5862,7 +5862,7 @@ struct Model::Impl {
             ssd_history.reset(prof);
             cs_th = std::thread([this] { cs_loop(); });
             std::fprintf(stderr, "ds4 tier: adaptive SSD stage=%d experts=%zu bytes=%llu limit=%llu\n", chain.stage,
-                         cold_budget.count, (unsigned long long) cold_budget.bytes, (unsigned long long) ssd_limit);
+                         cold_budget.count, (unsigned long long) cold_budget.bytes, (unsigned long long) cold_budget.limit);
         }
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (!init_peer_ar(err)) return false; // after expert placement: optional scratch does not shrink the expert cache
@@ -9386,8 +9386,7 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) {
                 if (cold_id(l.il, e)) {
                     const auto n = mx_part_bytes(l, 0) + mx_part_bytes(l, 1) + mx_part_bytes(l, 2);
-                    if (!cold_budget.add(n, l.slot[e] >= 0 || helper_owned(l, e)) ||
-                        (ssd_adapt && cold_budget.bytes > ssd_limit)) {
+                    if (!cold_budget.add(n, l.slot[e] >= 0 || helper_owned(l, e))) {
                         err = "DS4 SSD: exceeds stage budget or overlaps a GPU expert";
                         return false;
                     }
@@ -9778,7 +9777,6 @@ struct Model::Impl {
     }
     const bool resident_adapt = strict_resident_on(std::getenv("MAYA_DS4_STRICT_ADAPT"));
     const bool ssd_adapt = std::getenv("MAYA_DS4_SSD_INITIAL") != nullptr;
-    uint64_t ssd_limit = 0;
     const bool ssd_trace = ssd_adapt && strict_resident_on(std::getenv("MAYA_DS4_TIER_TRACE"));
     SsdHistory ssd_history;
     SsdReservation ssd_slot;
@@ -9804,14 +9802,14 @@ struct Model::Impl {
         const char* fixed = std::getenv("MAYA_DS4_SSD_ALLOWLIST");
         const char* limit = std::getenv("MAYA_DS4_SSD_LIMIT_MIB");
         if (limit && (!ssd_adapt || !ssd_tier_limit(chain.stage, limit))) {
-            err = "MAYA_DS4_SSD_LIMIT_MIB requires MAYA_DS4_SSD_INITIAL and an integer from 1 to 4096";
+            err = "MAYA_DS4_SSD_LIMIT_MIB requires MAYA_DS4_SSD_INITIAL and 1 to 6144 MiB (tail: 4096 max)";
             return false;
         }
         if (const char* path = ssd_adapt ? std::getenv("MAYA_DS4_SSD_INITIAL") : fixed) {
             const bool strict = strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT"));
             const bool replay = std::getenv("MAYA_DS4_INITIAL_PLACEMENT") != nullptr;
             if (ssd_adapt) {
-                ssd_limit = ssd_tier_limit(chain.stage, limit);
+                cold_budget.limit = ssd_tier_limit(chain.stage, limit);
                 const bool skips = disk_skip_w > 0 || ram_skip_w > 0 || skip_topp > 0 || yoco_mode() != 0 ||
                                    (o.experts > 0 && o.experts < g.k_exp);
                 if (!ssd_tier_allowed(chain.stage, strict, resident_adapt, fixed != nullptr, replay, skips)) {

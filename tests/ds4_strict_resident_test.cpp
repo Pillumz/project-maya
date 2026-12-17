@@ -47,9 +47,14 @@ int main() {
         CHECK(!d::cold_stage_ok(3, false, false, false));
         CHECK(!d::cold_stage_ok(3, false, true, true));
         d::ColdBudget b;
+        CHECK(b.limit == (4ull << 30));
         CHECK(!b.add(1024, true) && !b.add(0, false));
         CHECK(b.add(b.limit - 1, false) && b.add(1, false));
         CHECK(!b.add(1, false) && b.count == 2 && b.bytes == b.limit);
+        d::ColdBudget larger{6ull << 30};
+        CHECK(larger.add(5ull << 30, false) && !larger.add((1ull << 30) + 1, false));
+        CHECK(larger.add(1ull << 30, false) && !larger.add(1, false));
+        CHECK(!b.add(1, false));
         std::vector<std::string> masks;
         std::istringstream valid("24 SRRS\n25 RRRR\n"), invalid("24 GRRS\n25 RRRR\n"), strict("24 SRRS\n25 RRRR\n");
         CHECK(d::read_placement(valid, 24, 26, 4, masks, true) && masks[24] == "SRRS");

@@ -52,11 +52,11 @@ inline bool cold_stage_ok(int stage, bool strict, bool adapt, bool replay) {
 }
 
 struct ColdBudget {
-    static constexpr uint64_t limit = uint64_t{4} << 30;
+    uint64_t limit = uint64_t{4} << 30;   // fixed allowlists never override this
     uint64_t bytes = 0;
     size_t count = 0;
     bool add(uint64_t n, bool occupied) {
-        if (occupied || !n || n > limit - bytes) return false;
+        if (occupied || !n || bytes > limit || n > limit - bytes) return false;
         bytes += n;
         ++count;
         return true;
