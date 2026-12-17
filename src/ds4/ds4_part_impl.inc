@@ -123,6 +123,19 @@ struct PreDraft {
     std::vector<int> d;
     std::vector<float> c;
 } part_pre;
+void part_clear_draft() {
+    part_pre.have = false;
+    part_dargs = DraftArgs();
+    drafts_q = false;
+}
+// The v6 drafter makes at most five argmax proposals. The verifying sampler still
+// draws from the trunk; it never consumes a stale distribution from a previous draft.
+bool part_valid_drafts(const std::vector<int>& ids, const std::vector<float>& probs) const {
+    if (ids.size() != probs.size() || ids.size() > part::Chain::draft_block) return false;
+    for (size_t i = 0; i < ids.size(); ++i)
+        if (ids[i] < 0 || ids[i] >= g.vocab || !(probs[i] >= 0 && probs[i] <= 1)) return false;
+    return true;
+}
 
 // ---- common
 bool away(int il) const { return il < g.nl && (il < part_lo || il >= part_hi); }
@@ -453,8 +466,8 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
     (void) r.get<int32_t>();
     const int m = r.get<int32_t>();
     next = r.get<int32_t>();
-    part_take_pre(r, next);
-    if (r.bad || m < 0 || m > n) {
+    if (m >= 0 && m <= n) part_take_pre(r, next, p0 + m + 1);
+    if (r.bad || m < 0 || m > n || (chain.dspark && (next < 0 || next >= g.vocab))) {
         err = "pool: a bad verify answer";
         part_lost(err);
         return false;
@@ -524,6 +537,7 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
         w.put<float>(a.conf_min);
         w.put<float>(a.cum_min);
         w.put<int32_t>(a.min_n);
+        if (chain.dspark) w.put<int64_t>(pos);
         if (!part_send(part::kDraft, w)) {
             err = "pool: the link failed";
             return false;
@@ -534,11 +548,16 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
         (void) r.get<int32_t>();
         const int nd = r.get<int32_t>();
         drafts_q = r.get<uint8_t>() != 0;
+        if (chain.dspark && (r.bad || drafts_q || nd < 0 || nd > part::Chain::draft_block)) {
+            err = "pool: invalid chain DSpark header";
+            part_lost(err);
+            return false;
+        }
         out.assign((size_t) std::max(0, nd), 0);
         conf.assign((size_t) std::max(0, nd), 0.0f);
         for (int i = 0; i < nd; ++i) out[(size_t) i] = r.get<int32_t>();
         for (int i = 0; i < nd; ++i) conf[(size_t) i] = r.get<float>();
-        if (r.bad) {
+        if (r.bad || (chain.dspark && (r.at != r.n || !part_valid_drafts(out, conf)))) {
             err = "pool: a bad draft answer";
             part_lost(err);
             return false;
@@ -579,8 +598,15 @@ int part_sample(float temperature, float top_p, int top_k, float min_p, uint64_t
     if (chain.enabled() && part_trace())
         std::fprintf(stderr, "ds4 chain: stage=%d op=sample_reply pos=%lld waits=%lld cumulative_wait_ms=%.3f\n",
                      chain.stage, (long long) pos, (long long) part_waits, part_wait_ms);
-    if (r.bad) return -2;
-    part_take_pre(r, t);
+    if (r.bad) {
+        if (chain.dspark) part_lost("truncated chain DSpark sample");
+        return -2;
+    }
+    part_take_pre(r, t, pos);
+    if (chain.dspark && (r.bad || t < 0 || t >= g.vocab)) {
+        part_lost("invalid chain DSpark sample");
+        return -2;
+    }
     return t;
 }
 // a simple call made on the part too (no answer: a failure there shows at the next answer)
@@ -1061,8 +1087,8 @@ std::string part_session() {
         if (op == part::kBye) return "the link closed";
         if (chain.enabled()) {
             if ((!greeted && op != part::kHello) || (greeted && op == part::kHello)) return "expected one chain hello";
-            if (op == part::kShm || op == part::kDraft || (op == part::kVerify && !chain.lookup)) {
-                part_reply_send(1, "chain requires TCP and negotiated suffix verification; no DSpark");
+            if (op == part::kShm || (op == part::kDraft && !chain.dspark) || (op == part::kVerify && !chain.verifies())) {
+                part_reply_send(1, "chain requires TCP and negotiated drafting/verification");
                 return "unsupported chain command";
             }
         }
@@ -1082,8 +1108,9 @@ std::string part_session() {
             const int mtp = r.get<int32_t>();
             if (r.bad || version != chain.version() || !chain.matches(r, -1))
                 ok = false, err = "incompatible pool protocol, layer cuts or stage";
-            else if (chain.enabled() && (mtp || (chain.relay() && !part_link())))
-                ok = false, err = "chain needs a connected downstream and no drafter";
+            else if (chain.enabled() && (mtp || (chain.relay() && !part_link()) ||
+                                         g.n_mtp != (chain.draft_owner() ? 3 : 0)))
+                ok = false, err = "chain needs a connected downstream and negotiated MTP ownership";
             else if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
@@ -1133,6 +1160,8 @@ std::string part_session() {
             PartRows pr;
             if (r.bad || tq == nullptr || lr != T || sr != 0 || !part_rows_parse(r, pr) || pr.T != T || pr.r0 != 0)
                 ok = false, err = "a bad verify";
+            else if (chain.dspark && (T < 2 || (!chain.lookup && T > part::Chain::draft_block + 1)))
+                ok = false, err = "invalid chain DSpark verify window";
             else if (p0 != pos) ok = false, err = "a verify at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
                 std::vector<int> ids((size_t) T);
@@ -1145,7 +1174,7 @@ std::string part_session() {
                 if (ok) {
                     w.put<int32_t>(acc);
                     w.put<int32_t>(next);
-                    part_predraft(next, w, err);
+                    ok = part_predraft(next, w, err);
                 }
             }
             break;
@@ -1161,7 +1190,7 @@ std::string part_session() {
                 pp_mark(10);
                 if (x < 0) ok = false, err = "the sample failed";
                 w.put<int32_t>(x);
-                part_predraft(x, w, err);
+                if (ok) ok = part_predraft(x, w, err);
             }
             break;
         }
@@ -1180,12 +1209,20 @@ std::string part_session() {
             a.conf_min = r.get<float>();
             a.cum_min = r.get<float>();
             a.min_n = r.get<int32_t>();
+            if (chain.dspark && (r.get<int64_t>() != pos || r.bad || r.at != r.n || y < 0 || y >= g.vocab ||
+                                 a.max_n < 0 || a.min_n < 0 || a.min_n > part::Chain::draft_block)) {
+                ok = false;
+                err = "invalid or out-of-position chain DSpark request";
+                break;
+            }
             part_dargs = a;
             if (fail.empty()) {
                 std::vector<int> d;
                 std::vector<float> c;
                 ok = draft(y, d, c, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, a.max_n, a.conf_min, a.cum_min,
                            a.min_n);
+                if (ok && chain.dspark && (drafts_q || !part_valid_drafts(d, c)))
+                    ok = false, err = "invalid chain DSpark proposals";
                 if (ok) {
                     w.put<int32_t>((int32_t) d.size());
                     w.put<uint8_t>(drafts_q ? 1 : 0);
@@ -1301,6 +1338,7 @@ std::string part_session() {
             mark(r.get<uint8_t>() != 0);
             break;
         case part::kBegin:
+            if (chain.dspark) part_clear_draft();
             begin_request();
             part_dargs = DraftArgs();   // (a request's first draft call says whether it drafts)
             break;
@@ -1350,7 +1388,10 @@ std::string part_session() {
             args.b = std::move(m.second);
             ok = !r.bad && part_send(op, args);
         }
-        if (chain.relay() && !part_link()) ok = false, err = "chain lost its downstream link";
+        if (chain.relay() && !part_link()) {
+            ok = false;
+            if (err.empty()) err = "chain lost its downstream link";
+        }
         if (chain.enabled() && part_trace() && (op == part::kSample || op == part::kChunks))
             std::fprintf(stderr, "ds4 chain: stage=%d op=%s pos=%lld wall_ms=%.3f ok=%d\n", chain.stage,
                          op == part::kSample ? "sample" : "receive_prefill", (long long) pos,
@@ -1372,7 +1413,26 @@ std::string part_session() {
 }
 // the part: the next round's drafts after token y, with the last draft call's arguments, into an answer (n -1: none) -
 // the front takes them when its draft() asks the same, a round trip fewer a round
-void part_predraft(int y, part::Writer& w, std::string& err) {
+bool part_predraft(int y, part::Writer& w, std::string& err) {
+    if (chain.dspark) {
+        if (y < 0 || y >= g.vocab) {
+            err = "invalid chain DSpark seed";
+            return false;
+        }
+        w.put<int64_t>(pos);   // the upstream stage checks the committed prefix before accepting this reply
+        if (chain.relay()) {
+            // part_verify/part_sample just received this block. Forward it once; never re-draft on the relay.
+            const bool have = part_pre.have && part_pre.y == y;
+            w.put<int32_t>(have ? (int32_t) part_pre.d.size() : -1);
+            w.put<uint8_t>(0);
+            if (have) {
+                for (int x : part_pre.d) w.put<int32_t>(x);
+                for (float x : part_pre.c) w.put<float>(x);
+            }
+            part_pre.have = false;
+            return true;
+        }
+    }
     std::vector<int> nd;
     std::vector<float> nc;
     const DraftArgs& a = part_dargs;
@@ -1383,26 +1443,39 @@ void part_predraft(int y, part::Writer& w, std::string& err) {
         (full ? draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, 0, 0.0f, 0.0f, 0)
               : draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, a.max_n, a.conf_min, a.cum_min,
                       a.min_n))) {
+        if (chain.dspark && (drafts_q || !part_valid_drafts(nd, nc))) {
+            err = "invalid chain DSpark pre-draft";
+            return false;
+        }
         w.put<int32_t>((int32_t) nd.size());
         w.put<uint8_t>(drafts_q ? 1 : 0);
         for (int x : nd) w.put<int32_t>(x);
         for (float x : nc) w.put<float>(x);
     } else {
+        if (chain.dspark && a.set && y >= 0) return false;   // do not swallow an actual draft failure
         err.clear();
         w.put<int32_t>(-1);
         w.put<uint8_t>(0);
     }
+    return true;
 }
 // the front: an answer's drafts for the round after token y
-void part_take_pre(part::Reader& r, int y) {
+void part_take_pre(part::Reader& r, int y, int64_t expected) {
+    if (chain.dspark && r.get<int64_t>() != expected) r.bad = true;
     const int nd = r.get<int32_t>();
     part_pre.have = nd >= 0;
     part_pre.y = y;
     part_pre.q = r.get<uint8_t>() != 0;
+    if (chain.dspark && (r.bad || part_pre.q || nd < -1 || nd > part::Chain::draft_block)) {
+        r.bad = true;
+        part_pre.have = false;
+        return;
+    }
     part_pre.d.assign((size_t) std::max(0, nd), 0);
     part_pre.c.assign((size_t) std::max(0, nd), 0.0f);
     for (int i = 0; i < nd; ++i) part_pre.d[(size_t) i] = r.get<int32_t>();
     for (int i = 0; i < nd; ++i) part_pre.c[(size_t) i] = r.get<float>();
+    if (chain.dspark && (r.at != r.n || !part_valid_drafts(part_pre.d, part_pre.c))) r.bad = true;
     if (r.bad) part_pre.have = false;
 }
 void set_pen(int last_n, float repeat, float freq, float present) {

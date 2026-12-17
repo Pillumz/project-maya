@@ -1475,7 +1475,7 @@ struct Model::Impl {
     // round the scores differently)
     float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
     // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
-    bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
+    bool spec_bufs() const { return g.n_mtp > 0 || o.lookup || chain.dspark; }
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
                                       // read it: Dev::ev_seed; the next window's taps wait for every one, wait_seed)
     float* d_confv = nullptr;         // on the head device
@@ -4050,7 +4050,19 @@ struct Model::Impl {
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
         if (!chain.configure(std::getenv("MAYA_DS4_CHAIN"), g.nl, part_lo, !o.remote_part.empty(), o.dspark,
-                             o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err)) return false;
+                             o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err,
+                             std::getenv("MAYA_DS4_CHAIN_DSPARK"))) return false;
+        if (chain.dspark) {
+            if (!pk.gguf || !chain.draft_geometry(g) || o.vision || o.vision_only || o.tp != 1 ||
+                o.gpus.size() != 1 || !strict_resident() || sample_drafts || fly_cfg().window > 0 ||
+                (chain.draft_owner() && tri_of(ds4_env("DS4_PIN_Q8_EMBED")) != 1)) {
+                err = "chain DSpark: expected strict single-GPU 1214 GGUF text stages, exact verification, "
+                      "argmax proposals, MTP blocks and DS4_PIN_Q8_EMBED=1 on the tail only for drafting";
+                return false;
+            }
+            o.dspark = chain.draft_owner();   // local loader only; draft_block() also exposes the remote drafter
+            std::fprintf(stderr, "ds4 chain: DSpark v6 stage=%d blocks=%d verify=exact\n", chain.stage, g.n_mtp);
+        }
         if (chain.enabled()) {
             chain.lookup = o.lookup;
             part_hi = chain.end(g.nl);
@@ -5292,8 +5304,8 @@ struct Model::Impl {
             mk_split = true;
         }
 
-        // Only stage one embeds tokens. Other stages receive rows; the chain disables DSpark and multi-sequence runs.
-        if (!chain.enabled() || !part_srv) {
+        // The trunk embeds on stage one; a tail-local drafter embeds its own seed and noise tokens.
+        if (!chain.enabled() || !part_srv || chain.draft_owner()) {
             const Tensor* t = pk.get("embed.weight");
             const size_t nv = (size_t) g.vocab * g.dim;
             const bool f16 = t != nullptr && t->dtype == "F16" && t->bytes == nv * 2;
@@ -9884,6 +9896,14 @@ struct Model::Impl {
         }
         for (const Layer& l : L) {
             if (away(l.il)) continue;   // (the pool: the other side's layers - never copied here)
+            if (l.mtp && chain.draft_owner()) {
+                if (l.nm != 1 || l.rc_n || !chain.draft_slots(l.n_exp, l.n_slots, l.spare_vram, l.slot)) {
+                    err = "chain DSpark: every MTP expert must be resident in a distinct GPU slot";
+                    return false;
+                }
+                if (o.verbose) std::fprintf(stderr, "ds4 chain: MTP block %d all %d experts in VRAM\n", l.il - g.nl, l.n_exp);
+                continue;
+            }
             if (resident_adapt) {
                 if (l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4 || l.rc_n || l.mtp ||
                     (int) l.ram.size() != l.n_exp || (int) l.slot.size() != l.n_exp || l.vram_tab == nullptr) {
@@ -9966,7 +9986,7 @@ struct Model::Impl {
         }
         if (chain.enabled()) {
             for (const Layer& l : L) {
-                if (away(l.il)) continue;
+                if (away(l.il) || (chain.draft_owner() && l.mtp)) continue;
                 std::string mask;
                 for (int e = 0; e < l.n_exp; ++e) mask += l.slot[(size_t) e] >= 0 ? 'G' : cold_id(l.il, e) ? 'S' : 'R';
                 if (!fixed_placement.empty() && mask != fixed_placement[(size_t) l.il]) {
@@ -11525,6 +11545,7 @@ struct Model::Impl {
     }
 
     void reset() {
+        if (chain.dspark) part_clear_draft();
         if (part_link()) part_mirror(part::kReset, part::Writer());
         pos = 0;
         toks.clear();
@@ -11667,6 +11688,7 @@ struct Model::Impl {
     }
 
     bool restore(int64_t limit) {
+        if (chain.dspark) part_clear_draft();
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
@@ -28582,7 +28604,7 @@ void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
 }
-int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+int Model::draft_block() const { return has_drafter() ? p_->g.d_block : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
     Impl& p = *p_;
@@ -28602,7 +28624,7 @@ bool Model::drafts_sampled() const { return p_->drafts_q; }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
-bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
+bool Model::has_drafter() const { return p_->g.n_mtp > 0 || p_->chain.dspark; }
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }
