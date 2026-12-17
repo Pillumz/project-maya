@@ -62,6 +62,25 @@ Keep `DS4_REQUIRE_ALL_RAM=1`: it applies to the entire remaining copy inventory.
 
 The tail omits the S entries from initial copying, warm-up and predictive fetch. The CPU lane reads selected matrices through the file mapping. Chunked prefill uses the existing file staging path. Page cache hits are possible. The cumulative `ds4 SSD: request` counters cover CPU entries and prompt file items up to the next request boundary; bytes are logical matrix lengths. Compare those to physical process I/O and the flow logs. Wrapped pread alone misses mapped reads. Keep cgroup swap disabled and enforce the same runtime pressure and temperature guards.
 
+## Adaptive SSD placement (experimental)
+
+A chain stage can opt into a changing set of SSD experts. Use the adaptive residency settings above and a local R/S plan in the same format as the fixed tail. Each stage has its own mask. For example, on the relay:
+
+
+```sh
+unset MAYA_DS4_STRICT_RESIDENT MAYA_DS4_SSD_ALLOWLIST MAYA_DS4_INITIAL_PLACEMENT MAYA_DS4_PLACEMENT
+export MAYA_DS4_SSD_INITIAL="$PWD/relay.plan" DS4_AHEAD=0 MAYA_DS4_PROMPT_SKIP=0
+export MAYA_DS4_DISK_SKIP_W=0 MAYA_DS4_RAM_SKIP_W=0 MAYA_DS4_SKIP_TOPP=0
+```
+
+Keep `DS4_REQUIRE_ALL_RAM=1`. Every expert outside the initial S set must have a GPU slot or a verified pinned copy. The mask fixes the number and bytes of SSD experts **per layer** for the lease. The default stage ceilings are 2, 2, 4 GiB (front, relay, tail). An explicit `MAYA_DS4_SSD_LIMIT_MIB` can select 1–4096 MiB per process; the office test uses 4096, 3072, 4096. The initial selection must fit the limit and avoid every GPU ID. Fixed allowlists still apply only to the tail. Strict-all, fixed placement, initial GPU replay, legacy copy swapping, helper ownership, fewer routed experts, weight skips and prompt skipping are incompatible with adaptive SSD mode.
+
+The router stays unchanged. A selected file expert is available immediately through the normal CPU mapping or the chunk reader. The SSD policy observes new routing counts, independently of the GPU policy. At intervals of at least eight positions the score decays by 10% per 256 decode positions or 25% per chunked prompt call. A prompt contributes at most one point per expert; an incoming expert needs at least 1.5 points, fresh demand and a gain over a same-layer RAM victim. Speculative flow reads exclude SSD IDs. Ordinary filesystem caching can still affect physical reads.
+
+One background read per stage can fill a spare. The SSD reservation and the GPU writer exclude each other until the file worker completes or the GPU stream has been fenced. Only the owner between inference windows can publish a move. It checks the reservation, slot identities, complete three-matrix read and unchanged victim count. An incomplete or obsolete read leaves both old mappings in place. The outgoing expert already exists in the immutable pack. Its RAM slot becomes the next spare; there is no write-back. A later RAM-to-GPU exchange is a separate operation. Unloading discards this placement history.
+
+With `--verbose`, `ds4 tier:` records SSD moves and cumulative request-boundary counters (including successful matrix bytes for promotion reads). `MAYA_DS4_TIER_TRACE=1` additionally prints every completed GPU exchange, allowing offline replay against the startup masks. `ds4 SSD:` counts logical CPU and prompt demand separately. Take another request to snapshot the preceding one. Physical reads, mapped accesses, promotion reads and model demand are distinct measurements.
+
 ## Replaying a placement
 
 With strict residency, chain mode and `--verbose`, capture the actual local ID masks separately for each stage after a successful run:
@@ -88,8 +107,8 @@ The experimental reader supports the 1214 Q5_K layer-14 table with 256 values pe
 In a build configured with `MAYA_BUILD_TESTS=ON`:
 
 ```sh
-cmake --build "$build" --target ds4_pool_test ds4_chain_test ds4_strict_resident_test ds4_cache_swap_test ds4_engram_reader_test ds4_engram_remote_test
-ctest --test-dir "$build" -R '^ds4_(pool|chain|strict_resident|cache_swap|engram_reader|engram_remote)_test$' --output-on-failure
+cmake --build "$build" --target ds4_pool_test ds4_chain_test ds4_strict_resident_test ds4_ssd_tier_test ds4_cache_swap_test ds4_engram_reader_test ds4_engram_remote_test
+ctest --test-dir "$build" -R '^ds4_(pool|chain|strict_resident|ssd_tier|cache_swap|engram_reader|engram_remote)_test$' --output-on-failure
 python3 tools/check_hip_compat.py
 ```
 

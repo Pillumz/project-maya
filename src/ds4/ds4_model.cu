@@ -55,6 +55,7 @@
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_strict_resident.hpp"
+#include "ds4_ssd_tier.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -2234,6 +2235,9 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4 SSD: request cpu=%llu flow=%llu cpu_bytes=%llu flow_bytes=%llu\n",
                          (unsigned long long) cold_cpu.load(), (unsigned long long) cold_flow.load(),
                          (unsigned long long) cold_cpu_bytes.load(), (unsigned long long) cold_flow_bytes.load());
+        if (ssd_adapt)
+            std::fprintf(stderr, "ds4 tier: request stage=%d moves=%lld stale=%lld errors=%lld pending=%d read_bytes=%llu\n",
+                         chain.stage, cs_done, ssd_stale, ssd_errors, (int) ssd_slot.busy(), (unsigned long long) ssd_reads.load());
         // A part server bypasses the HTTP request loop's profile save. Snapshot completed requests only.
         if (part_srv && chain.enabled() && !o.profile_out.empty()) save_profile();
         late_check(false);   // (#1026: what the requests before allocated after the plan - their restore points ...)
@@ -2336,8 +2340,7 @@ struct Model::Impl {
     }();
     float cs_margin = 1.25f;
     int cs_every = 8, cs_since = 0, cs_inflight = 0;
-    struct CSwap {
-        int layer = 0, in = -1, out = -1, slot = -1;
+    struct CSwap : SsdMove {
         bool ok = false;
     };
     std::vector<int> cs_free;   // layer -> its free slot for a move in (-1: none)
@@ -5855,6 +5858,12 @@ struct Model::Impl {
         // (MAYA_DS4_STRICT_RESIDENT=1: the copies and their pins verified once the load's pinning is done, in
         //  either order - cp_pin ran here or already inside copy_experts)
         if (!strict_resident_verify(err)) return false;
+        if (ssd_adapt) {
+            ssd_history.reset(prof);
+            cs_th = std::thread([this] { cs_loop(); });
+            std::fprintf(stderr, "ds4 tier: adaptive SSD stage=%d experts=%zu bytes=%llu limit=%llu\n", chain.stage,
+                         cold_budget.count, (unsigned long long) cold_budget.bytes, (unsigned long long) ssd_limit);
+        }
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (!init_peer_ar(err)) return false; // after expert placement: optional scratch does not shrink the expert cache
         if (!init_peer_window(err)) return false; // the decode windows' peer pool (DS4_HIP_PEER_AR_DECODE)
@@ -9377,11 +9386,12 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) {
                 if (cold_id(l.il, e)) {
                     const auto n = mx_part_bytes(l, 0) + mx_part_bytes(l, 1) + mx_part_bytes(l, 2);
-                    if (!cold_budget.add(n, l.slot[e] >= 0 || helper_owned(l, e))) {
-                        err = "MAYA_DS4_SSD_ALLOWLIST: exceeds 4 GiB or overlaps a GPU expert";
+                    if (!cold_budget.add(n, l.slot[e] >= 0 || helper_owned(l, e)) ||
+                        (ssd_adapt && cold_budget.bytes > ssd_limit)) {
+                        err = "DS4 SSD: exceeds stage budget or overlaps a GPU expert";
                         return false;
                     }
-                    continue;   // never copy or warm these experts
+                    continue;   // excluded from initial copies and warm-up
                 }
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) {   // (the helper's: in its pool)
                     for (int r = 0; r < 3; ++r)
@@ -9392,7 +9402,7 @@ struct Model::Impl {
             }
         }
         if (!cold_mask.empty()) {
-            if (!cold_budget.count) { err = "MAYA_DS4_SSD_ALLOWLIST: empty"; return false; }
+            if (!cold_budget.count) { err = "DS4 SSD: empty initial set"; return false; }
             std::fprintf(stderr, "ds4 SSD: experts=%zu bytes=%llu\n", cold_budget.count, (unsigned long long) cold_budget.bytes);
         }
         std::stable_sort(warm.begin(), warm.end(), [](const Warm& a, const Warm& b) { return a.share > b.share; });
@@ -9762,11 +9772,18 @@ struct Model::Impl {
     // fallback) and requires --mmap-experts off, fixed or adaptive placement, no RAM store, no copy swap, no RAM tier and
     // pinning on; the state is verified after the load's pinning (strict_resident_verify).  Unset: none of it.
     static bool strict_resident() {
-        // Both policies require the pinning, lending and swap guards. Only the
-        // explicit SSD policy may exclude listed IDs from the copy inventory.
-        return strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT")) || std::getenv("MAYA_DS4_SSD_ALLOWLIST");
+        // All policies require the pinning, lending and swap guards.
+        return strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT")) || std::getenv("MAYA_DS4_SSD_ALLOWLIST") ||
+               std::getenv("MAYA_DS4_SSD_INITIAL");
     }
     const bool resident_adapt = strict_resident_on(std::getenv("MAYA_DS4_STRICT_ADAPT"));
+    const bool ssd_adapt = std::getenv("MAYA_DS4_SSD_INITIAL") != nullptr;
+    uint64_t ssd_limit = 0;
+    const bool ssd_trace = ssd_adapt && strict_resident_on(std::getenv("MAYA_DS4_TIER_TRACE"));
+    SsdHistory ssd_history;
+    SsdReservation ssd_slot;
+    long long ssd_errors = 0, ssd_stale = 0;
+    std::atomic<uint64_t> ssd_reads{0};
     std::vector<std::string> cold_mask;
     ColdBudget cold_budget;
     std::atomic<uint64_t> cold_cpu{0}, cold_flow{0}, cold_cpu_bytes{0}, cold_flow_bytes{0};
@@ -9784,15 +9801,30 @@ struct Model::Impl {
     }
     long long resident_rejected = 0;
     bool strict_resident_preflight(std::string& err) {
-        if (const char* path = std::getenv("MAYA_DS4_SSD_ALLOWLIST")) {
-            if (!cold_stage_ok(chain.stage, strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT")),
-                               resident_adapt, std::getenv("MAYA_DS4_INITIAL_PLACEMENT") != nullptr)) {
+        const char* fixed = std::getenv("MAYA_DS4_SSD_ALLOWLIST");
+        const char* limit = std::getenv("MAYA_DS4_SSD_LIMIT_MIB");
+        if (limit && (!ssd_adapt || !ssd_tier_limit(chain.stage, limit))) {
+            err = "MAYA_DS4_SSD_LIMIT_MIB requires MAYA_DS4_SSD_INITIAL and an integer from 1 to 4096";
+            return false;
+        }
+        if (const char* path = ssd_adapt ? std::getenv("MAYA_DS4_SSD_INITIAL") : fixed) {
+            const bool strict = strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT"));
+            const bool replay = std::getenv("MAYA_DS4_INITIAL_PLACEMENT") != nullptr;
+            if (ssd_adapt) {
+                ssd_limit = ssd_tier_limit(chain.stage, limit);
+                const bool skips = disk_skip_w > 0 || ram_skip_w > 0 || skip_topp > 0 || yoco_mode() != 0 ||
+                                   (o.experts > 0 && o.experts < g.k_exp);
+                if (!ssd_tier_allowed(chain.stage, strict, resident_adapt, fixed != nullptr, replay, skips)) {
+                    err = "MAYA_DS4_SSD_INITIAL needs adaptive chain, no strict-all, fixed list, replay or skips (MAYA_DS4_PROMPT_SKIP=0)";
+                    return false;
+                }
+            } else if (!cold_stage_ok(chain.stage, strict, resident_adapt, replay)) {
                 err = "MAYA_DS4_SSD_ALLOWLIST needs an adaptive tail without strict-all or placement replay";
                 return false;
             }
             std::ifstream in(path);
             if (!read_placement(in, part_lo, part_hi, g.n_exp, cold_mask, true)) {
-                err = "MAYA_DS4_SSD_ALLOWLIST: invalid local R/S masks";
+                err = "DS4 SSD: invalid local R/S masks";
                 return false;
             }
             ahead_mode = 0;   // demand only, no predicted disk reads
@@ -9824,7 +9856,7 @@ struct Model::Impl {
             return false;
         }
         if (cold_mask.empty()) std::fprintf(stderr, "ds4: strict resident: require pinned copies, no VRAM lending to prompts\n");
-        else std::fprintf(stderr, "ds4: explicit SSD tail, pinned copies for all remaining CPU experts\n");
+        else std::fprintf(stderr, "ds4: explicit SSD placement, pinned copies for all remaining CPU experts\n");
         return true;
     }
     // After the load's pinning (cp_pin, in either order): every CPU-lane expert has its local copy and every chunk
@@ -9832,12 +9864,16 @@ struct Model::Impl {
     bool strict_resident_verify(std::string& err) {
         if (!strict_resident()) return true;
         if (!cold_mask.empty() && !cold_budget.count) {
-            err = "MAYA_DS4_SSD_ALLOWLIST: no cold inventory verified";
+            err = "DS4 SSD: no cold inventory verified";
             return false;
         }
         if (resident_adapt && (devs.size() != 1 || groups.size() != 1 || NH != 1 || !copy_mode || !cp_dma ||
                                ln_one || ln_land || ln_win || ln_zc || !flow_copy_dma || !tab_bufs())) {
             err = "strict adaptation requires one GPU, one pinned NUMA part, DS4_STREAM=0, DS4_FLOW_COPY_DMA=1 and table buffers";
+            return false;
+        }
+        if (ssd_adapt && (cache_ths.empty() || chunks.empty() || !chunks[0] || !chunks[0]->flow)) {
+            err = "adaptive SSD requires the expert cache worker and chunked flow";
             return false;
         }
         std::vector<char> owned(resident_adapt ? ram_part.size() : 0, 0);
@@ -9857,6 +9893,12 @@ struct Model::Impl {
                     return false;
                 }
                 const int spare = copy_spare[l.il];
+                if (ssd_adapt && cold_mask[l.il].find('S') != std::string::npos &&
+                    (spare < 0 || l.n_exp != g.n_exp || l.heat.size() != (size_t) g.n_exp ||
+                     l.host.size() != (size_t) g.n_exp)) {
+                    err = "adaptive SSD needs a verified spare and profile for every mixed layer";
+                    return false;
+                }
                 if ((l.spare_vram >= 0) != (spare >= 0) || l.spare_vram >= l.n_slots ||
                     (spare >= 0 && ((size_t) spare >= owned.size() || owned[spare]++))) {
                     err = "strict adaptation: invalid spare pair";
@@ -14437,12 +14479,59 @@ struct Model::Impl {
         for (auto& u : tick_upd) u.clear();
         tick_jobs.clear();
     }
-    void cache_tick(int T) {
+    void cache_tick(int T, bool prompt = false) {
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
-        swap_tick(T);
+        swap_tick(T, prompt);
         tick_flush();
+    }
+    // One read per stage at a time. Both schedulers run here between windows.
+    // Neither can take a layer whose verified RAM spare still has a writer.
+    void ssd_queue(int tokens, bool prompt) {
+        if (!ssd_history.tick(tokens, prompt)) return;
+        SsdChoice best;
+        for (int il = part_lo; il < part_hi && il < g.nl; ++il) {
+            const Layer& l = L[il];
+            if (cold_mask[il].find('S') == std::string::npos) continue;
+            ssd_history.observe(il, (size_t) il * g.n_exp, prof, prompt, cold_mask[il], l.ram, l.heat,
+                                ssd_slot.busy() || l.swap_pending ? -1 : copy_spare[il], best);
+        }
+        if (best.move.layer < 0) return;
+        CSwap c;
+        static_cast<SsdMove&>(c) = best.move;
+        Layer& l = L[c.layer];
+        if (!ssd_move_ok(c, cold_mask[c.layer], l.slot, l.ram, copy_spare[c.layer], ram_part.size()) ||
+            !ssd_slot.reserve(c, l.swap_pending)) {
+            std::fprintf(stderr, "ds4 tier: invalid promotion at layer %d\n", c.layer);
+            std::abort();
+        }
+        {
+            std::lock_guard<std::mutex> lk(cs_mu);
+            cs_q.push_back(c);
+        }
+        cs_cv.notify_one();
+    }
+    void ssd_switch(Layer& l, const CSwap& c) {
+        if (l.swap_pending || !ssd_slot.matches(c) || c.slot != copy_spare[c.layer]) {
+            std::fprintf(stderr, "ds4 tier: lost spare reservation at layer %d\n", c.layer);
+            std::abort();
+        }
+        const auto victim_count = prof[(size_t) c.layer * g.n_exp + c.out];
+        if (ssd_publish(c, c.ok, victim_count, cold_mask[c.layer], l.slot, l.ram, copy_spare[c.layer], ram_part.size())) {
+            l.host[c.in] = (uint8_t*) mx_mat(l, c.in, 0);
+            l.host[c.out] = (uint8_t*) mx_mat(l, c.out, 0);
+            ++cs_done;
+            if (o.verbose)
+                std::fprintf(stderr, "ds4 tier: stage=%d move=%lld layer=%d in=%d out=%d\n",
+                             chain.stage, cs_done, c.layer, c.in, c.out);
+        } else if (c.ok) {
+            ++ssd_stale;   // the victim was picked again; both active mappings stay
+        } else {
+            ++ssd_errors;
+            std::fprintf(stderr, "ds4 tier: read failed layer=%d expert=%d, kept both mappings\n", c.layer, c.in);
+        }
+        ssd_slot.release();
     }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
@@ -14453,6 +14542,10 @@ struct Model::Impl {
         }
         for (const CSwap& c : rd) {
             Layer& l = L[(size_t) c.layer];
+            if (ssd_adapt) {
+                ssd_switch(l, c);
+                continue;
+            }
             --cs_inflight;
             if (!c.ok || l.ram[(size_t) c.in] >= 0 || l.slot[(size_t) c.in] >= 0 || l.ram[(size_t) c.out] < 0 ||
                 l.slot[(size_t) c.out] >= 0 || l.swap_pending) {
@@ -14476,19 +14569,29 @@ struct Model::Impl {
                 cs_q.pop_front();
             }
             const Layer& l = L[(size_t) c.layer];
-            bool ok = true;
-            for (int r = 0; r < 3 && ok; ++r) {
-                const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
-                for (int X = 0; X < NH && ok; ++X)
-                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) c.in * l.mx_stride[r] + (uint64_t) X * nb, nb,
-                                    ram_part[(size_t) c.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r]);
+            if (ssd_adapt) {
+                c.ok = ssd_read(l, c.in, ram_part[c.slot][0], cp_lay[c.layer],
+                                [&](int r) { return mx_part_bytes(l, r); },
+                                [&](int file, uint64_t off, size_t n, uint8_t* dst) {
+                                    if (!pk.read_at(file, off, n, dst)) return false;
+                                    ssd_reads.fetch_add(n, std::memory_order_relaxed);
+                                    return true;
+                                });
+            } else {
+                c.ok = true;
+                for (int r = 0; r < 3 && c.ok; ++r) {
+                    const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                    for (int X = 0; X < NH && c.ok; ++X)
+                        c.ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) c.in * l.mx_stride[r] + (uint64_t) X * nb, nb,
+                                          ram_part[(size_t) c.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r]);
+                }
             }
-            c.ok = ok;
             std::lock_guard<std::mutex> lk(cs_mu);
             cs_ready.push_back(c);
         }
     }
-    void swap_tick(int T) {
+    void swap_tick(int T, bool prompt) {
+        if (ssd_slot.busy()) cs_switch();
         if (copy_swap && copy_mode) {
             cs_switch();
             cs_since += T;
@@ -14512,6 +14615,7 @@ struct Model::Impl {
             for (Layer& l : L) l.cpu_hits.clear();                  //  to a run still: no move starts - the spare slot
             return;                                                 //  and the slots under the buffers are its)
         }
+        if (ssd_adapt) ssd_queue(T, prompt);
         cache_queue();
     }
     // the swaps under way waited for and switched in: before a run of chunks lends the tail its slots (a swap's copy
@@ -14616,7 +14720,7 @@ struct Model::Impl {
             l.sw_in = -1;
             --sw_inflight;
             ++st.swaps;
-            if (resident_adapt && o.verbose && (st.swaps <= 3 || st.swaps % 128 == 0))
+            if (resident_adapt && o.verbose && (ssd_trace || st.swaps <= 3 || st.swaps % 128 == 0))
                 std::fprintf(stderr, "ds4 adaptive: stage=%d swaps=%lld rejected=%lld layer=%d in=%d out=%d\n",
                              chain.stage, (long long) st.swaps, resident_rejected, l.il, sw.in, sw.out);
         }
@@ -14629,9 +14733,10 @@ struct Model::Impl {
             if (l.cpu_hits.empty() || (resident_adapt && away(l.il))) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
+            if (ssd_slot.owns(l.il)) continue;   // its pinned spare is the SSD worker's destination
             int best = -1, vin = -1;
             for (int e : hits) {
-                if (cold_id(l.il, e)) continue;   // only the two pinned tiers exchange slots
+                if (cold_id(l.il, e)) continue;   // VRAM can take an SSD expert only after promotion to RAM
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
@@ -24507,7 +24612,7 @@ struct Model::Impl {
         st.tokens += took;
         const double trc_head = now_ms();
         if (settle) settle_learn();
-        cache_tick(took);
+        cache_tick(took, true);
         const double trc_tick = now_ms();
         // (a part with more to come: the next part reads on, and the last one seeds the drafter - its last chunk's
         //  taps, as one call's; a part before the skip's cut never reaches the layers they are taken at - and settles
