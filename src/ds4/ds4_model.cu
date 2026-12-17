@@ -2701,6 +2701,12 @@ struct Model::Impl {
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                    if (chain.enabled() && part_trace())
+                        std::fprintf(stderr, "ds4 chain: stage=%d op=events pos=%lld tokens=%d attention_ms=%.3f "
+                                     "route_ms=%.3f experts_ms=%.3f response_wait_ms=%.3f reduce_ms=%.3f gap_ms=%.3f\n",
+                                     chain.stage, (long long) pos, prof_T,
+                                     sample_ms[1] + sample_ms[8] + sample_ms[9] + sample_ms[10], sample_ms[2],
+                                     sample_ms[3], sample_ms[4], sample_ms[5], sample_ms[0]);
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
                 }
@@ -9811,6 +9817,9 @@ struct Model::Impl {
     std::vector<std::string> cold_mask;
     ColdBudget cold_budget;
     std::atomic<uint64_t> cold_cpu{0}, cold_flow{0}, cold_cpu_bytes{0}, cold_flow_bytes{0};
+    // Chain trace only. The single CPU lane runs concurrently with the GPU.
+    // Record service time before publishing each result; never fence for a trace.
+    std::atomic<uint64_t> chain_lane_ns{0}, chain_l14_ns{0}, chain_lane_entries{0};
     bool cold_id(int il, int e) const {
         return (size_t) il < cold_mask.size() && (size_t) e < cold_mask[il].size() && cold_mask[il][e] == 'S';
     }
@@ -18397,6 +18406,12 @@ struct Model::Impl {
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (chain.enabled() && part_trace()) {
+                        const auto ns = (uint64_t) (lt.c_ms * 1e6);
+                        chain_lane_ns.fetch_add(ns, std::memory_order_relaxed);
+                        if (l.il == 14) chain_l14_ns.fetch_add(ns, std::memory_order_relaxed);
+                        chain_lane_entries.fetch_add(ents.size(), std::memory_order_relaxed);
+                    }
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
@@ -24887,6 +24902,12 @@ struct Model::Impl {
         // left of their reads by then is the window's Engram time
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
+        const bool trace_window = chain.enabled() && part_trace();
+        const int64_t io0 = trace_window ? eg_io_ns.load() : 0;
+        const uint64_t cpu0 = trace_window ? chain_lane_ns.load() : 0;
+        const uint64_t l140 = trace_window ? chain_l14_ns.load() : 0;
+        const uint64_t entries0 = trace_window ? chain_lane_entries.load() : 0;
+        const uint64_t ssd0 = trace_window ? cold_cpu_bytes.load() : 0;
         for (int li = 0; li < pk.eg_layers; ++li) {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
@@ -24904,6 +24925,14 @@ struct Model::Impl {
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on;   // (every decode window - the verify windows too: the T==1-only gate left DSpark's
                                  //  rare resting steps the whole profile, see prof_mark)
+        if (trace_window && prof_on) {
+            // Optional sampling of the existing event profiler. Keep normal DS4_PROF behavior by default.
+            static const int every = [] {
+                const char* n = std::getenv("MAYA_DS4_CHAIN_PROF_EVERY");
+                return n ? std::max(1, std::atoi(n)) : 1;
+            }();
+            prof_window = p0 % every == 0;
+        }
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
@@ -24927,11 +24956,20 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
-        st.head_ms += now_ms() - th;
-        if (chain.enabled() && part_trace())
+        const double head_sync_ms = now_ms() - th;
+        st.head_ms += head_sync_ms;
+        if (trace_window)
             std::fprintf(stderr, "ds4 chain: stage=%d op=window pos=%lld tokens=%d tx_bytes=%lld "
                          "send_ms=%.3f wall_ms=%.3f\n", chain.stage, (long long) p0, T,
                          (long long) (part_tx_bytes - tx_start), part_net_ms - tx_ms, now_ms() - tl);
+        if (trace_window) {
+            std::fprintf(stderr, "ds4 chain: stage=%d op=service pos=%lld tokens=%d lane_ms=%.3f l14_ms=%.3f "
+                         "entries=%llu logical_ssd=%llu eg_io_ms=%.3f eg_wait_ms=%.3f setup_ms=%.3f sync_ms=%.3f\n",
+                         chain.stage, (long long) p0, T, (chain_lane_ns.load() - cpu0) / 1e6,
+                         (chain_l14_ns.load() - l140) / 1e6, (unsigned long long) (chain_lane_entries.load() - entries0),
+                         (unsigned long long) (cold_cpu_bytes.load() - ssd0), (eg_io_ns.load() - io0) / 1e6,
+                         (eg_wait_ns.load() - eg_w0) / 1e6, tl - te, head_sync_ms);
+        }
         prof_collect(false);
         pos += T;
         st.tokens += T;
