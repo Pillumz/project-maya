@@ -1,8 +1,8 @@
-// src/ds4/ds4_strict_resident.hpp - MAYA_DS4_STRICT_RESIDENT=1: strict fixed expert residency for a DS4 GGUF.
+// src/ds4/ds4_strict_resident.hpp - MAYA_DS4_STRICT_RESIDENT=1: strict expert residency for a DS4 GGUF.
 //
 // The CPU lane's experts all copied into RAM at the load and their chunks CUDA-pinned, so nothing a routed expert
 // needs is read from the SSD at run time.  It builds on DS4_REQUIRE_ALL_RAM=1 (ds4_model.cu's strict_ram: every CPU
-// expert copied, no disk fallback) and requires --mmap-experts off, --no-expert-cache, no RAM store (--ssd-cache /
+// expert copied, no disk fallback) and requires --mmap-experts off, fixed or adaptive placement, no RAM store (--ssd-cache /
 // DS4_STORE_GB), no copy swap (MAYA_DS4_COPY_SWAP / DS4_COPY_SWAP), no RAM tier (MAYA_DS4_RAM_TIER - it leaves the
 // rest of the CPU lane on the SSD) and pinning on (DS4_COPY_PIN not 0).  After the load's pinning (cp_pin, in the
 // cp_pin_last order or not) the state is verified: every CPU-lane expert has its local copy and every chunk holding
@@ -54,6 +54,7 @@ struct StrictResidentConfig {
     bool ssd_store = false;       ///< the RAM store is on (--ssd-cache or DS4_STORE_GB)
     bool copy_swap = false;       ///< the copy swap is on (MAYA_DS4_COPY_SWAP / DS4_COPY_SWAP)
     bool ram_tier = false;        ///< the RAM tier is on (MAYA_DS4_RAM_TIER): the rest of the lane stays on the SSD
+    bool adapt = false;           ///< opt-in local cache with pinned, reversible exchanges
     bool copy_pin_off = false;    ///< DS4_COPY_PIN=0: the copies are not pinned
 };
 
@@ -71,8 +72,8 @@ inline bool strict_resident_config_ok(const StrictResidentConfig& c, std::string
         why = "requires --mmap-experts off";
         return false;
     }
-    if (c.expert_cache) {
-        why = "requires --no-expert-cache (the expert cache swaps experts between VRAM and the CPU lane)";
+    if (c.expert_cache != c.adapt) {
+        why = c.adapt ? "strict adaptation requires the expert cache" : "requires --no-expert-cache (or explicit strict adaptation)";
         return false;
     }
     if (c.ssd_store) {
@@ -92,6 +93,33 @@ inline bool strict_resident_config_ok(const StrictResidentConfig& c, std::string
         return false;
     }
     return true;
+}
+
+// apply_slots reserves one slot for a partial layer with at least two slots. A
+// full arena has no spare, so n-1 active experts cannot be replayed adaptively.
+inline int resident_plan_slots(int active, int experts, bool adapt) {
+    if (active < 0 || active > experts) return -1;
+    if (!adapt || active == 0 || active == experts) return active;
+    return active + 1 < experts ? active + 1 : -1;
+}
+
+// Only the two exclusive spares may be written before the next table update. The
+// active GPU and RAM slots remain readable while the cache worker runs.
+inline bool resident_exchange_ok(int in_gpu, int in_ram, int out_gpu, int out_ram,
+                                 int spare_gpu, int spare_ram, int gpu_slots, size_t ram_slots) {
+    return in_gpu == -1 && out_ram == -1 && in_ram >= 0 && (size_t) in_ram < ram_slots &&
+           out_gpu >= 0 && out_gpu < gpu_slots && spare_gpu >= 0 && spare_gpu < gpu_slots &&
+           spare_ram >= 0 && (size_t) spare_ram < ram_slots && in_ram != spare_ram && out_gpu != spare_gpu;
+}
+
+// Queue both directions, then fence even a partially submitted operation. Publishing
+// only one side of a swap would turn its evicted expert into a file-backed one.
+template<class Upload, class Download, class Fence>
+bool resident_exchange(Upload up, Download down, Fence fence) {
+    bool ok = true;
+    for (int r = 0; r < 3 && ok; ++r) ok = up(r);
+    for (int r = 0; r < 3 && ok; ++r) ok = down(r);
+    return fence() && ok;
 }
 
 /// The loaded state: how many of the CPU lane's experts there are and how many of them have their local copy

@@ -33,6 +33,20 @@ Strict residency rejects partial CPU copies, missing CUDA registrations, helper-
 
 Use `--suffix-draft 0` on all three stages for the v2 baseline. For speculative prompt lookup use the same positive value (e.g. 3) on all stages. This selects v3, which reserves rollback buffers and rejects peers without verification support. The front proposes continuations from matching suffixes already in the conversation. Each stage runs its own layers over the proposed window. The tail verifies and returns the accepted prefix length and next token; the relay and front roll back rejected positions. Collect the `prompt lookup:` diagnostics and time complete tasks. DSpark proposals remain disabled.
 
+## Adaptive residency (experimental)
+
+For a strict GGUF chain, remove `--no-expert-cache` on each participating stage, keep the other strict settings and use:
+
+```sh
+unset MAYA_DS4_PLACEMENT DS4_CHECK_SWAPS
+export MAYA_DS4_STRICT_ADAPT=1 DS4_COPY_NUMA=1 DS4_FLOW_COPY_DMA=1
+export DS4_STREAM=0 DS4_STREAM_WIN=0 DS4_LAND=0 DS4_RECENT=0 DS4_CACHE_THREADS=1
+```
+
+Each stage owns one GPU and one pinned NUMA copy arena per local layer. The planner reserves a GPU slot and a pinned RAM slot for each swappable layer. Budget for both; the RAM cost versus a fixed plan includes the expert displaced by the spare GPU slot. The initial mask describes startup only. Capture it as below. Set `MAYA_DS4_INITIAL_PLACEMENT` to that plan for another adaptive trial with the same starting IDs. For a fixed control use `MAYA_DS4_PLACEMENT` instead, unset both adaptive variables and restore `--no-expert-cache`.
+
+The existing heat policy uses the initial profile and recent window picks. A chunked prompt contributes to heat only with the separate `DS4_SETTLE_MS` setting. Each worker copies three matrices in each direction directly into its two spares. Only after stream completion can the next window switch both mappings. A rejected move keeps both old slots. See `ds4 adaptive:` in verbose logs for completed moves and rejection counts. This changes placement within the owning layer only. Expert IDs still come from the model router. CPU/GPU arithmetic and generated tokens can differ from a fixed run.
+
 ## Replaying a placement
 
 With strict residency, chain mode and `--verbose`, capture the actual local ID masks separately for each stage after a successful run:
@@ -59,8 +73,8 @@ The experimental reader supports the 1214 Q5_K layer-14 table with 256 values pe
 In a build configured with `MAYA_BUILD_TESTS=ON`:
 
 ```sh
-cmake --build "$build" --target ds4_pool_test ds4_chain_test ds4_strict_resident_test ds4_engram_reader_test ds4_engram_remote_test
-ctest --test-dir "$build" -R '^ds4_(pool|chain|strict_resident|engram_reader|engram_remote)_test$' --output-on-failure
+cmake --build "$build" --target ds4_pool_test ds4_chain_test ds4_strict_resident_test ds4_cache_swap_test ds4_engram_reader_test ds4_engram_remote_test
+ctest --test-dir "$build" -R '^ds4_(pool|chain|strict_resident|cache_swap|engram_reader|engram_remote)_test$' --output-on-failure
 python3 tools/check_hip_compat.py
 ```
 

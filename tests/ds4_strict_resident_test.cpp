@@ -52,6 +52,40 @@ int main() {
         CHECK(d::strict_resident_config_ok(good(), why));
         CHECK(why.empty());
     }
+    {
+        auto c = good();
+        std::string why;
+        c.adapt = true;
+        CHECK(!d::strict_resident_config_ok(c, why));
+        c.expert_cache = true;
+        CHECK(d::strict_resident_config_ok(c, why));
+        c.require_all_ram = false;
+        CHECK(!d::strict_resident_config_ok(c, why));
+        CHECK(d::resident_plan_slots(0, 384, true) == 0);
+        CHECK(d::resident_plan_slots(31, 384, true) == 32);
+        CHECK(d::resident_plan_slots(383, 384, true) == -1);
+        CHECK(d::resident_plan_slots(384, 384, true) == 384);
+        CHECK(d::resident_plan_slots(383, 384, false) == 383);
+        CHECK(d::resident_exchange_ok(-1, 3, 2, -1, 0, 4, 3, 5));
+        CHECK(!d::resident_exchange_ok(-1, 3, 2, -1, 2, 4, 3, 5));
+        CHECK(!d::resident_exchange_ok(-1, 3, 2, -1, 0, 3, 3, 5));
+        CHECK(!d::resident_exchange_ok(-1, 3, 2, -1, 0, -1, 3, 5));
+        CHECK(!d::resident_exchange_ok(-1, 3, 2, -1, 0, 5, 3, 5));
+        CHECK(!d::resident_exchange_ok(-1, -1, 2, -1, 0, 4, 3, 5));
+        for (int fault = 0; fault <= 7; ++fault) {
+            int calls = 0, fences = 0;
+            int v[2][3] = {{1, 2, 3}, {}}, h[2][3] = {{4, 5, 6}, {}};
+            const bool ok = d::resident_exchange(
+                [&](int r) { v[1][r] = h[0][r]; return calls++ != fault; },
+                [&](int r) { h[1][r] = v[0][r]; return calls++ != fault; },
+                [&] { ++fences; return fault != 6; });
+            CHECK(fences == 1 && ok == (fault == 7));
+            for (int r = 0; r < 3; ++r) {
+                CHECK(v[0][r] == 1 + r && h[0][r] == 4 + r);
+                if (ok) CHECK(v[1][r] == h[0][r] && h[1][r] == v[0][r]);
+            }
+        }
+    }
     {   // each requirement alone, and what it says when it is not met
         struct Case {
             const char* what;

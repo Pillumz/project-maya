@@ -2226,6 +2226,9 @@ struct Model::Impl {
     // the last answer left in it
     void begin_request() {
         store_drain();
+        if (resident_adapt && o.verbose)
+            std::fprintf(stderr, "ds4 adaptive: stage=%d request swaps=%lld rejected=%lld pending=%d\n",
+                         chain.stage, (long long) st.swaps, resident_rejected, sw_inflight);
         // A part server bypasses the HTTP request loop's profile save. Snapshot completed requests only.
         if (part_srv && chain.enabled() && !o.profile_out.empty()) save_profile();
         late_check(false);   // (#1026: what the requests before allocated after the plan - their restore points ...)
@@ -5813,7 +5816,8 @@ struct Model::Impl {
                                                                                             : devs.size() > 1 ? 4 : 1));
             sw_bufs.resize((size_t) nt);
             for (SwapBufs& B : sw_bufs) {
-                if (!halloc(B.a, maxb, err) || !halloc(B.b, maxb, err) || !halloc(B.h, maxb, err)) return false;
+                if (!resident_adapt && (!halloc(B.a, maxb, err) || !halloc(B.b, maxb, err) || !halloc(B.h, maxb, err)))
+                    return false;   // direct resident swaps need no staging buffers
                 for (Dev& d : devs) {
                     cudaSetDevice(d.id);
                     cudaStream_t cs = nullptr;
@@ -8348,7 +8352,8 @@ struct Model::Impl {
     std::vector<std::string> fixed_placement;
     bool place_experts(std::string& err) {
         fixed_placement.clear();
-        if (const char* path = std::getenv("MAYA_DS4_PLACEMENT")) {
+        const char* placement = std::getenv(resident_adapt ? "MAYA_DS4_INITIAL_PLACEMENT" : "MAYA_DS4_PLACEMENT");
+        if (const char* path = placement) {
             if (!strict_resident() || !chain.enabled() || devs.size() != 1 || groups.size() != 1 ||
                 std::any_of(L.begin(), L.end(), [&](const Layer& l) {
                     return l.mtp || l.n_cls != 1 || l.n_exp != g.n_exp || l.nm != 1;
@@ -8647,7 +8652,12 @@ struct Model::Impl {
                     l.n_vram = 0;
                     if (away(l.il)) continue;
                     const auto& mask = fixed_placement[(size_t) l.il];
-                    l.n_vram = (int) std::count(mask.begin(), mask.end(), 'G');
+                    const int active = (int) std::count(mask.begin(), mask.end(), 'G');
+                    l.n_vram = resident_plan_slots(active, l.n_exp, resident_adapt);
+                    if (l.n_vram < 0) {
+                        err = "MAYA_DS4_INITIAL_PLACEMENT: cannot reserve a GPU spare for this layer";
+                        return false;
+                    }
                     used += ucount(l) * l.n_vram;
                 }
                 if (used > budget) {
@@ -9717,15 +9727,25 @@ struct Model::Impl {
             });
         for (auto& t : th) t.join();
     }
-    // MAYA_DS4_STRICT_RESIDENT=1 (opt-in, a GGUF's; ds4_strict_resident.hpp): strict fixed expert residency - the
+    // MAYA_DS4_STRICT_RESIDENT=1 (opt-in, a GGUF's; ds4_strict_resident.hpp): strict expert residency - the
     // CPU lane's experts all copied into RAM and their chunks CUDA-pinned, nothing a routed expert needs read from
     // the SSD at run time.  It builds on DS4_REQUIRE_ALL_RAM=1 (strict_ram below: every CPU expert copied, no disk
-    // fallback) and requires --mmap-experts off, --no-expert-cache, no RAM store, no copy swap, no RAM tier and
+    // fallback) and requires --mmap-experts off, fixed or adaptive placement, no RAM store, no copy swap, no RAM tier and
     // pinning on; the state is verified after the load's pinning (strict_resident_verify).  Unset: none of it.
     static bool strict_resident() {
         return strict_resident_on(std::getenv("MAYA_DS4_STRICT_RESIDENT"));
     }
+    const bool resident_adapt = strict_resident_on(std::getenv("MAYA_DS4_STRICT_ADAPT"));
+    long long resident_rejected = 0;
     bool strict_resident_preflight(std::string& err) {
+        if (!resident_adapt && std::getenv("MAYA_DS4_INITIAL_PLACEMENT")) {
+            err = "MAYA_DS4_INITIAL_PLACEMENT requires MAYA_DS4_STRICT_ADAPT";
+            return false;
+        }
+        if (resident_adapt && (!strict_resident() || !chain.enabled() || check_swaps || std::getenv("MAYA_DS4_PLACEMENT"))) {
+            err = "MAYA_DS4_STRICT_ADAPT requires a strict chain, without fixed masks or file-based swap checks";
+            return false;
+        }
         if (!strict_resident()) return true;
         StrictResidentConfig c;
         c.gguf = pk.gguf;
@@ -9733,6 +9753,7 @@ struct Model::Impl {
         c.require_all_ram = req != nullptr && std::atoi(req) != 0;
         c.mmap_experts = o.mmap_experts;
         c.expert_cache = o.expert_cache;
+        c.adapt = resident_adapt;
         c.ssd_store = store_request() != 0.0;
         c.copy_swap = copy_swap;
         c.ram_tier = ram_tier;
@@ -9750,6 +9771,12 @@ struct Model::Impl {
     // holding those copies is pinned for CUDA. An all-VRAM run needs no copies.
     bool strict_resident_verify(std::string& err) {
         if (!strict_resident()) return true;
+        if (resident_adapt && (devs.size() != 1 || groups.size() != 1 || NH != 1 || !copy_mode || !cp_dma ||
+                               ln_one || ln_land || ln_win || ln_zc || !flow_copy_dma || !tab_bufs())) {
+            err = "strict adaptation requires one GPU, one pinned NUMA part, DS4_STREAM=0, DS4_FLOW_COPY_DMA=1 and table buffers";
+            return false;
+        }
+        std::vector<char> owned(resident_adapt ? ram_part.size() : 0, 0);
         StrictResidentTiers t;
         for (const auto& c : chunks) {
             if (c && c->borrow) {
@@ -9759,6 +9786,29 @@ struct Model::Impl {
         }
         for (const Layer& l : L) {
             if (away(l.il)) continue;   // (the pool: the other side's layers - never copied here)
+            if (resident_adapt) {
+                if (l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4 || l.rc_n || l.mtp ||
+                    (int) l.ram.size() != l.n_exp || (int) l.slot.size() != l.n_exp || l.vram_tab == nullptr) {
+                    err = "strict adaptation: unsupported layer layout";
+                    return false;
+                }
+                const int spare = copy_spare[l.il];
+                if ((l.spare_vram >= 0) != (spare >= 0) || l.spare_vram >= l.n_slots ||
+                    (spare >= 0 && ((size_t) spare >= owned.size() || owned[spare]++))) {
+                    err = "strict adaptation: invalid spare pair";
+                    return false;
+                }
+                std::vector<char> slots((size_t) l.n_slots, 0);
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int gslot = l.slot[e], rslot = l.ram[e];
+                    if ((gslot >= 0) == (rslot >= 0) ||
+                        (gslot >= 0 && (gslot >= l.n_slots || gslot == l.spare_vram || slots[gslot]++)) ||
+                        (rslot >= 0 && ((size_t) rslot >= owned.size() || owned[rslot]++))) {
+                        err = "strict adaptation: missing or aliased expert slot";
+                        return false;
+                    }
+                }
+            }
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0) continue;
                 if (helper_owned(l, e)) {
@@ -9779,9 +9829,11 @@ struct Model::Impl {
         ch.bytes = ram_chunk_bytes;
         for (const Layer& l : L) {
             if (away(l.il)) continue;
-            for (int e = 0; e < l.n_exp; ++e) {
-                if (l.ram.empty() || l.ram[(size_t) e] < 0) continue;
-                const size_t slot = (size_t) l.ram[(size_t) e];
+            // A spare becomes a live CPU slot at the first exchange. Verify its full extent too.
+            for (int e = 0; e < l.n_exp + (resident_adapt ? 1 : 0); ++e) {
+                const int idx = e == l.n_exp ? copy_spare[l.il] : (l.ram.empty() ? -1 : l.ram[(size_t) e]);
+                if (idx < 0) continue;
+                const size_t slot = (size_t) idx;
                 if (!copy_mode || slot >= ram_part.size() || NH < 1 || NH > kMaxNH) {
                     err = "strict resident: invalid CPU expert slot";
                     return false;
@@ -9791,7 +9843,8 @@ struct Model::Impl {
                     size_t c = 0;
                     for (; c < ram_chunks.size(); ++c) {
                         const uintptr_t base = (uintptr_t) ram_chunks[c];
-                        if (p >= base && p - base < ram_chunk_bytes[c]) break;
+                        if (p >= base && p - base < ram_chunk_bytes[c] &&
+                            cp_lay[l.il][3] <= ram_chunk_bytes[c] - (p - base)) break;
                     }
                     if (c == ram_chunks.size()) {
                         err = "strict resident: expert part outside the copy arena";
@@ -14192,7 +14245,31 @@ struct Model::Impl {
         store->unpin(s);
         return true;
     }
+    // A stage owns one GPU and one NUMA copy. Both destinations are reserved at
+    // load; neither is a source for inference until cache_switch publishes the pair.
+    bool resident_swap(Layer& l, const Swap& sw, SwapBufs& B) {
+        if (away(l.il) || l.nm != 1 || !copy_mode || !cp_dma || NH != 1 ||
+            sw.in < 0 || sw.in >= l.n_exp || sw.out < 0 || sw.out >= l.n_exp ||
+            sw.ram != copy_spare[(size_t) l.il] ||
+            !resident_exchange_ok(l.slot[sw.in], l.ram[sw.in], l.slot[sw.out], l.ram[sw.out],
+                                  l.spare_vram, sw.ram, l.n_slots, ram_part.size())) return false;
+        if (cudaSetDevice(devs[l.dev].id) != cudaSuccess) return false;
+        const auto stream = B.st[l.dev];
+        const auto& off = cp_lay[l.il];
+        auto* gpu_in = sat(l, l, l.spare_vram, l.blob);
+        auto* gpu_out = sat(l, l, l.slot[sw.out], l.blob);
+        auto* ram_in = ram_part[l.ram[sw.in]][0];
+        auto* ram_out = ram_part[sw.ram][0];
+        return resident_exchange([&](int r) {
+            return cudaMemcpyAsync(gpu_in + l.lay.trellis[r], ram_in + off[r], mx_part_bytes(l, r),
+                                   cudaMemcpyHostToDevice, stream) == cudaSuccess;
+        }, [&](int r) {
+            return cudaMemcpyAsync(ram_out + off[r], gpu_out + l.lay.trellis[r], mx_part_bytes(l, r),
+                                   cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+        }, [&] { return cudaStreamSynchronize(stream) == cudaSuccess; });
+    }
     bool swap_in_mx(Layer& l, Swap& sw, SwapBufs& B) {
+        if (resident_adapt) return resident_swap(l, sw, B);
         uint8_t *sw_a = B.a, *sw_b = B.b, *sw_h = B.h;   // (this thread's)
         const std::vector<cudaStream_t>& copy_st = B.st;
         // (a copy holds its slot till this swap's switch; an in-place one the RAM store holds: from its slot)
@@ -14392,7 +14469,12 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
-            if (discard_failed_cache_swap(sw.ready, l.swap_pending, l.sw_in, sw_inflight)) {
+            const bool publish = sw.ready && (!resident_adapt ||
+                (sw.ram >= 0 && sw.ram == copy_spare[l.il] && l.swap_pending && l.sw_in == sw.in &&
+                 resident_exchange_ok(l.slot[sw.in], l.ram[sw.in], l.slot[sw.out], l.ram[sw.out],
+                                      l.spare_vram, sw.ram, l.n_slots, ram_part.size())));
+            if (discard_failed_cache_swap(publish, l.swap_pending, l.sw_in, sw_inflight)) {
+                if (resident_adapt) ++resident_rejected;
                 std::fprintf(stderr, "ds4 cache: layer %d expert %d: failed move discarded; active experts unchanged\n",
                              l.il, sw.in);
                 continue;
@@ -14449,6 +14531,9 @@ struct Model::Impl {
             l.sw_in = -1;
             --sw_inflight;
             ++st.swaps;
+            if (resident_adapt && o.verbose && (st.swaps <= 3 || st.swaps % 128 == 0))
+                std::fprintf(stderr, "ds4 adaptive: stage=%d swaps=%lld rejected=%lld layer=%d in=%d out=%d\n",
+                             chain.stage, (long long) st.swaps, resident_rejected, l.il, sw.in, sw.out);
         }
     }
     // the next moves: per layer the hottest CPU-lane expert the windows used, in place of the coldest VRAM one (and of
@@ -14456,7 +14541,7 @@ struct Model::Impl {
     void cache_queue() {
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
-            if (l.cpu_hits.empty()) continue;
+            if (l.cpu_hits.empty() || (resident_adapt && away(l.il))) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
             int best = -1, vin = -1;
@@ -23526,6 +23611,7 @@ struct Model::Impl {
     // the flow reads past it, and the decode's first tokens read them a page fault at a time - one V100, 64 GB of RAM,
     // Maya-S from an NVMe, after 4K tokens: 2.8 tokens/s the first 64, 8.0 the next.  Only the page cache sees it.
     void warm_after(int n) {
+        if (resident_adapt) return;   // all local experts already resident; no file prefetch while swapping
         static const int wmin = std::getenv("DS4_WARM_MIN") ? std::atoi(std::getenv("DS4_WARM_MIN")) : 512;
         if (!file_experts || n < wmin || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return;
         if (devs.size() > 1 && std::getenv("DS4_WARM_GB") == nullptr) return;   // (one GPU's, by default)
