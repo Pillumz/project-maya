@@ -4082,8 +4082,12 @@ struct Model::Impl {
             o.dspark = chain.draft_owner();   // local loader only; draft_block() also exposes the remote drafter
             std::fprintf(stderr, "ds4 chain: DSpark v6 stage=%d blocks=%d verify=exact\n", chain.stage, g.n_mtp);
         }
+        if (!chain.configure_prefix(std::getenv("MAYA_DS4_CHAIN_PREFIX"), o.vision || o.vision_only,
+                                    !o.ablate.empty(), err)) return false;
         if (chain.enabled()) {
             chain.lookup = o.lookup;
+            if (chain.prefix)
+                std::fprintf(stderr, "ds4 chain: text shared prefix v%u, one RAM snapshot per stage\n", chain.version());
             part_hi = chain.end(g.nl);
             front_only = part_hi < g.nl;   // neither front nor relay owns a fallback copy
             if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS"))
@@ -4130,6 +4134,10 @@ struct Model::Impl {
             return false;
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
+        if (chain.prefix && ids.size() != 1) {
+            err = "MAYA_DS4_CHAIN_PREFIX requires one GPU per stage";
+            return false;
+        }
         devs.resize(ids.size());
         if (prof_on) {
             prof_pool.resize((size_t) ndev);
@@ -11796,7 +11804,12 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        const size_t need = slot_bytes(pics.size());
+        if (chain.prefix && need > ChainPrefix::max_bytes) {
+            err = "chain prefix exceeded the RAM limit";
+            return 0;
+        }
+        out.assign(need, 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
@@ -11820,7 +11833,10 @@ struct Model::Impl {
         }
         for (Dev& d : devs) {   // (the devices' work ends before their state is read)
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess && chain.prefix) {
+                err = "chain prefix save: device synchronization failed";
+                return 0;
+            }
         }
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
@@ -11852,13 +11868,13 @@ struct Model::Impl {
             const int di = L[(size_t) s.layer].dev;
             const uint8_t* ckv = s.ckv[(size_t) di];
             const uint8_t* ik = s.ik[(size_t) di];   // (a pack whose sources are not index sources: none, zeros)
-            if (ckv == nullptr) {
+            if (ckv == nullptr && !(chain.prefix && ik != nullptr)) {
                 err = "source layer " + std::to_string(s.layer) + "'s rows are not on its device";
                 return 0;
             }
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
             cudaSetDevice(devs[(size_t) di].id);
-            if (cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            if ((ckv != nullptr && cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess) ||
                 (ik != nullptr && cudaMemcpy(p + off + cb, ik, ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
                 err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                 return 0;
@@ -11939,6 +11955,10 @@ struct Model::Impl {
         }
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
+        if (chain.prefix && toks_in != shared_start.ids) {
+            err = "chain prefix token mismatch";
+            return false;
+        }
         off += (size_t) n * 4;
         std::vector<PicMark> marks;
         {
@@ -11973,7 +11993,10 @@ struct Model::Impl {
         }
         for (Dev& d : devs) {   // (their work ends before the state is written over)
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess && chain.prefix) {
+                err = "chain prefix restore: device synchronization failed";
+                return false;
+            }
         }
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
@@ -28374,6 +28397,24 @@ std::string Model::pool_line() const { return p_->pc != nullptr && !p_->part_srv
 bool Model::pool_front() const { return p_->front_only; }
 bool Model::chain_vision() const { return p_->chain.vision(); }
 bool Model::pool_lost() const { return p_->front_dead; }
+bool Model::chain_prefix_enabled() const { return p_->chain.prefix; }
+ChainPrefix::Use Model::chain_prefix_plan(const std::vector<int>& prompt, int64_t shared, bool cold) const {
+    if (!p_->chain.prefix || p_->chain.stage != 1) return ChainPrefix::Use::none;
+    return p_->shared_start.plan(prompt, shared, cold);
+}
+bool Model::chain_prefix_exchange(ChainPrefix::Use use, const std::vector<int>& prompt, int64_t shared,
+                                  std::string& err) {
+    const uint32_t op = use == ChainPrefix::Use::keep ? part::kPrefixKeep : part::kPrefixTake;
+    int64_t ack = 0;
+    if (use != ChainPrefix::Use::none && chain_prefix_plan(prompt, shared, false) == use &&
+        p_->part_prefix(op, prompt.data(), shared, ack)) {
+        if (!ack) std::fprintf(stderr, "ds4 chain: prefix over RAM limit, not kept\n");
+        return true;
+    }
+    p_->part_lost("shared prefix transaction failed");
+    err = "MAYA_DS4_CHAIN: lost a stage; shared prefix transaction failed";
+    return false;
+}
 int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb, std::string& msg, std::string& err) {
     Pack pk;
     if (!pk.load(pack, err)) return -1;

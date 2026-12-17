@@ -103,7 +103,7 @@ struct Stage {
     }
     bool feed_windows(...) { std::abort(); }
     bool forward_chunks(int*, int, int, std::string&) { std::abort(); }
-    void reset() { pos=0; part_clear_draft(); if (part_link()) part_mirror(part::kReset, {}); }
+    void reset() { pos=0; toks.clear(); part_clear_draft(); if (part_link()) part_mirror(part::kReset, {}); }
     void checkpoint(int slot) {
         saved=pos; part::Writer w; w.put<int32_t>(slot); part_mirror(part::kCheckpoint,w);
     }
@@ -112,7 +112,34 @@ struct Stage {
     bool fail_sample=false;
     void pin() { ++pins; }
     void mark(bool b) { ++marks; part::Writer w; w.put<uint8_t>(b); part_mirror(part::kMark,w); }
-    void begin_request() { ++begins; }
+    // Seed a synthetic 1024-token prefill on kBegin instead of sending 90 MiB
+    // of mock activations. The two TCP links, transaction and dispatch are real.
+    bool oversized=false, wrong_id=false, fail_load=false;
+    void begin_request() {
+        ++begins;
+        if (!chain.prefix) return;
+        pos=1024; toks.assign(1024,7);
+        if (wrong_id) ++toks[512];
+        kv.front()=10+chain.stage;
+        index.front()=20+chain.stage;
+    }
+    std::vector<int> slot_checks() const { return {}; }
+    size_t slot_bytes(size_t) const { return oversized ? ChainPrefix::max_bytes+1 : 2+toks.size()*4; }
+    size_t slot_save(std::vector<uint8_t>& out, std::string&, std::vector<int>) {
+        CHECK(!oversized && out.empty());
+        out.resize(slot_bytes(0));
+        out[0]=kv.front(); out[1]=index.front();
+        std::memcpy(out.data()+2,toks.data(),toks.size()*4);
+        return out.size();
+    }
+    bool slot_load(const uint8_t* data, size_t bytes, int64_t n, std::string&, void*) {
+        CHECK(bytes==2+(size_t)n*4);
+        kv.front()=data[0]; index.front()=data[1];
+        if (fail_load) return false;   // simulate a partially written stage
+        pos=n; toks.resize(n);
+        std::memcpy(toks.data(),data+2,n*4);
+        return true;
+    }
     void set_logit_bias(const std::vector<std::pair<int,float>>& e) { biases += (int)e.size(); }
 
 #include "../src/ds4/ds4_part_impl.inc"
@@ -298,9 +325,10 @@ void vision(bool lookup) {
         CHECK(s->part_image_tags.empty());
     }
 }
-void suffix() {
+void suffix(bool prefix) {
     Stage a(0,true), b(15,true), c(30,false);
     a.chain.lookup=b.chain.lookup=c.chain.lookup=true;
+    a.chain.prefix=b.chain.prefix=c.chain.prefix=prefix;
     auto tc=c.serve_one(); CHECK(b.link(c));
     auto tb=b.serve_one(); CHECK(a.link(b));
     std::string err;
@@ -403,6 +431,63 @@ void dspark_guards() {
         auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
     }
 }
+enum class Fault { none, bad_id, capacity, partial };
+void shared_prefix(bool lookup, Fault fault) {
+    using Use = ChainPrefix::Use;
+    Stage a(0,true), b(15,true), c(30,false);
+    std::string err;
+    for (Stage* s : {&a,&b,&c}) {
+        s->o.max_context=4096;
+        s->chain.lookup=lookup;
+        CHECK(s->chain.configure_prefix("1",false,false,err));
+        CHECK(s->chain.version()==(lookup ? 8u : 7u));
+    }
+    c.wrong_id=fault==Fault::bad_id;
+    c.oversized=fault==Fault::capacity;
+    b.fail_load=fault==Fault::partial;
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    std::vector<int> ids(1025,7);
+    auto& start=a.shared_start;
+    CHECK(start.plan(ids,1024,false)==Use::keep);
+    CHECK(start.plan(ids,1023,false)==Use::none);
+    CHECK(start.plan(ids,1025,false)==Use::none);
+    CHECK(start.plan(ids,1024,true)==Use::none);
+    a.begin_request(); a.part_mirror(part::kBegin,{});
+    int64_t ack=-1;
+    const bool kept=a.part_prefix(part::kPrefixKeep,ids.data(),1024,ack);
+    if (fault==Fault::bad_id) {
+        CHECK(!kept && a.front_dead && !a.part_link());
+    } else if (fault==Fault::capacity) {
+        CHECK(kept && ack==0 && a.sample(0,1,1,0,0,0)==1124);
+    } else {
+        CHECK(kept && ack==1024);
+        ids.back()=91;   // a different user turn
+        CHECK(start.plan(ids,1024,false)==Use::take);
+        CHECK(start.plan(ids,1024,true)==Use::none);
+        ids.push_back(0);
+        CHECK(start.plan(ids,1025,false)==Use::none);
+        ++ids[1023];   // an unrelated request overwrites the active state on all stages
+        CHECK(start.plan(ids,1024,false)==Use::none);
+        a.reset(); CHECK(a.forward(ids.data(),1,1,err,0));
+        CHECK(a.sample(0,1,1,0,0,0)==101 && a.kv.front()==1);
+        --ids[1023];
+        CHECK(start.plan(ids,1024,false)==Use::take);
+        const bool taken=a.part_prefix(part::kPrefixTake,ids.data(),1024,ack);
+        if (fault==Fault::partial) CHECK(!taken && a.front_dead && !a.part_link());
+        else CHECK(taken && ack==1024 && a.sample(0,1,1,0,0,0)==1124);
+    }
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    if (fault==Fault::partial) CHECK(a.pos==1 && b.pos==1 && c.pos==1024);
+    for (Stage* s : {&a,&b,&c}) {
+        if (fault==Fault::bad_id || fault==Fault::capacity)
+            CHECK(s->shared_start.ids.empty() && s->shared_start.state.empty());
+        if (fault==Fault::none) {
+            CHECK(s->pos==1024 && s->toks==std::vector<int>(1024,7));
+            CHECK(s->kv.front()==10+s->chain.stage && s->index.front()==20+s->chain.stage);
+        }
+    }
+}
 void failure() {
     Stage a(0,true), b(15,true), c(30,false);
     c.fail_sample=true;
@@ -448,6 +533,27 @@ int main() {
             CHECK(tail.part_keep_source(j)==(j==3));
         }
     }
+    CHECK(!part::Chain().configure_prefix("1",false,false,err));
+    {
+        Stage b(15,true), c(30,false);
+        CHECK(!b.chain.configure_prefix("1",true,false,err));
+        CHECK(!b.chain.configure_prefix("1",false,true,err));
+        CHECK(!b.chain.configure_prefix("yes",false,false,err));
+        CHECK(b.chain.configure_prefix("1",false,false,err));
+        CHECK(c.chain.configure_prefix("0",false,false,err) && c.chain.version()==2);
+        part::Writer legacy; c.chain.write(legacy);
+        part::Reader short_ack(legacy.b);
+        CHECK(!b.chain.matches(short_ack,1));
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
+    }
+    {
+        Stage b(15,true), c(30,false);
+        b.chain.prefix=c.chain.prefix=true;
+        c.chain.lookup=true;   // v7 and v8 must not mix either
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
+    }
+    for (auto fault : {Fault::none,Fault::bad_id,Fault::capacity,Fault::partial}) shared_prefix(false,fault);
+    shared_prefix(true,Fault::none);
     startup_barrier();
     exercise();
     vision(false);
@@ -462,12 +568,18 @@ int main() {
         c.chain.image_token=id;
         auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
     }
-    suffix();
+    suffix(false);
+    suffix(true);
     {
         Stage a(0,true);
         a.chain.dspark=true;
         CHECK(!a.chain.set_image_token("129264",a.g.vocab,err));
         CHECK(!a.chain.vision() && a.chain.version()==6);
+        CHECK(!a.chain.configure_prefix("1",false,false,err));
+        a.chain.dspark=false;
+        CHECK(a.chain.set_image_token("129264",a.g.vocab,err));
+        CHECK(!a.chain.configure_prefix("1",false,false,err));
+        CHECK(!a.chain.prefix && a.chain.version()==4);
     }
     dspark_guards();
     dspark(false);

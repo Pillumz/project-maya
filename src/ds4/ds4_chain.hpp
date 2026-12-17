@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ds4_part_net.hpp"
+#include "ds4_chain_prefix.hpp"
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -11,6 +12,7 @@ namespace maya::ds4::part {
 struct Chain {
     int first = 0, second = 0, stage = 0;   // stages 1..3; 0 preserves the original two-peer protocol
     bool lookup = false;
+    bool prefix = false;   // v7/v8: one RAM prefix on each stage
     bool dspark = false;   // v6: only the tail holds MTP weights, all three stages verify
     bool verifies() const { return lookup || dspark; }
     bool draft_owner() const { return dspark && stage == 3; }
@@ -18,11 +20,11 @@ struct Chain {
     bool enabled() const { return stage != 0; }
     int image_token = -1;   // v4/v5: the tower stays on the front, image row tags follow the tokens
     bool vision() const { return enabled() && image_token >= 0; }
-    uint32_t version() const { return !enabled() ? 1u : dspark ? 6u : (vision() ? 4u : 2u) + (lookup ? 1u : 0u); }
+    uint32_t version() const { return !enabled() ? 1u : dspark ? 6u : (prefix ? 7u : vision() ? 4u : 2u) + (lookup ? 1u : 0u); }
     bool set_image_token(const char* s, int vocab, std::string& err) {
         if (!s || !*s) return true;
-        if (dspark) {
-            err = "DSpark v6 cannot carry image tags";
+        if (dspark || prefix) {
+            err = "DSpark and prefix modes cannot carry image tags";
             return false;
         }
         int64_t id = 0;
@@ -94,6 +96,17 @@ struct Chain {
         return true;
     }
 
+    bool configure_prefix(const char* setting, bool vision, bool ablation, std::string& err) {
+        prefix = false;
+        if (!setting || std::strcmp(setting, "0") == 0) return true;
+        if (std::strcmp(setting, "1") || !enabled() || dspark || this->vision() || vision || ablation) {
+            err = "MAYA_DS4_CHAIN_PREFIX=1 requires a text chain, --dspark none, --vision off and no ablation";
+            return false;
+        }
+        prefix = true;
+        return true;
+    }
+
     // Optional local barrier after weight load. A listening SSH forward is
     // not evidence that the remote stage is ready. Do not probe it with a
     // sacrificial connection, retry a failed hello or change the wire protocol.
@@ -129,12 +142,14 @@ struct Chain {
         w.put<int32_t>(stage);
         if (vision()) w.put<int32_t>(image_token);
         if (dspark) w.put<int32_t>(lookup ? 1 : 0);
+        if (prefix) w.put<uint32_t>(version());   // require an explicit v7/v8 acknowledgement
     }
     bool matches(Reader& r, int direction) const {
         if (!enabled()) return true;
         const int a = r.get<int32_t>(), b = r.get<int32_t>(), peer = r.get<int32_t>();
         if (vision() && r.get<int32_t>() != image_token) return false;
         if (dspark && (r.get<int32_t>() != (lookup ? 1 : 0) || r.at != r.n)) return false;
+        if (prefix && r.get<uint32_t>() != version()) return false;
         return !r.bad && a == first && b == second && peer == stage + direction;
     }
 };
