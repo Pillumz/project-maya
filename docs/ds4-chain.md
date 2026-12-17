@@ -29,6 +29,27 @@ The relay owns independent upstream and downstream links. A failed downstream li
 
 Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The default planner uses the routing profile and the available memory at startup. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
 
+## Opt-in 1214 pictures
+
+Keep the default text launch unless testing the entire chain. For 1214, use
+`MAYA_DS4_CHAIN_IMAGE_TOKEN=129264` on **all three** stages and a matching vision pack
+and `--vision on` on the front only. Build its separate index with the 1214
+`vision/vision.{bin,json}` pinned in `tools/ds4/download_1214.json`, keeping the text
+shards and tokenizer identical. Keep `--vision off` on the relay and tail.
+All stages must have their layers' `ffn.gate.bias_vl`. Verify the front actually reports
+`INFO vision=ds4`; a tower load failure can leave it text-only. Budget about 926 MiB
+additional pinned host memory plus image buffers on the front and check the logged
+vision room and lender (prompt scratch when large enough) against the GPU budget.
+
+v4 (no lookup) and v5 (suffix lookup) negotiate the token ID on both links. The front
+encodes the GENI RGB file locally. The normal activation and KV frames carry its result.
+Within chunk/window headers only, the bitwise complement of the image token marks a real
+span row. The receiving stage restores the ID **before** forwarding it, skips Engram on
+that row and selects the vision routing bias. The relay re-tags the same positions. A
+literal ID in text or a suffix draft is not a picture. Tags last one forward call; the
+compressed IDs retain the Engram boundary. No other framing changes. The legacy mixed
+pool still rejects GENI; text chains keep v2/v3.
+
 ## Prompt lookup
 
 Use `--suffix-draft 0` on all three stages for the v2 baseline. For speculative prompt lookup use the same positive value (e.g. 3) on all stages. This selects v3, which reserves rollback buffers and rejects peers without verification support. The front proposes continuations from matching suffixes already in the conversation. Each stage runs its own layers over the proposed window. The tail verifies and returns the accepted prefix length and next token; the relay and front roll back rejected positions. Collect the `prompt lookup:` diagnostics and time complete tasks. DSpark proposals remain disabled.

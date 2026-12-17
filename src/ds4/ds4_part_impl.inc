@@ -8,7 +8,7 @@
 // both, in order, so the two halves always hold the same positions.  A link that fails or times out: the front drops
 // it, reads the conversation again through all its layers (it keeps the whole model) and finishes the request alone.
 //
-// One conversation (--parallel 1); no pictures, no slots and no log-probabilities through the link (each falls back).
+// One conversation (--parallel 1); no slots or log-probabilities. Only a negotiated v4/v5 chain carries pictures.
 
 // ---- state
 // A relay receives exactly as a part does, then runs the same front path on its own output.
@@ -389,6 +389,33 @@ bool part_connect(std::string& err) {
                      "source(s) shipped, %zu bytes a row\n", K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
     return true;
 }
+// A tagged row is the bitwise complement of the image ID. An ordinary occurrence of the same ID
+// (including a suffix proposal) stays text. No pixels or extra frames cross either boundary.
+int64_t part_image_at = 0;
+std::vector<uint8_t> part_image_tags;
+bool part_image_row(int64_t p) const {
+    return !part_image_tags.empty() && p >= part_image_at && (size_t) (p - part_image_at) < part_image_tags.size() &&
+           part_image_tags[(size_t) (p - part_image_at)];
+}
+void part_put_ids(part::Writer& w, int64_t p0, const int* tk, int n) const {
+    const size_t at = w.b.size();
+    w.put_bytes(tk, (size_t) n * 4);
+    if (!chain.vision() || part_defer) return;
+    const int32_t tag = ~chain.image_token;
+    for (int t = 0; t < n; ++t)
+        if (tk[t] == chain.image_token && in_image(p0 + t))
+            std::memcpy(w.b.data() + at + (size_t) t * 4, &tag, 4);
+}
+void part_unpack_ids(int64_t p0, std::vector<int>& ids) {
+    if (!chain.vision()) return;
+    part_image_at = p0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != ~chain.image_token) continue;   // other negative IDs still fail forward's range check
+        if (part_image_tags.empty()) part_image_tags.resize(ids.size());
+        part_image_tags[i] = 1;
+        ids[i] = chain.image_token;
+    }
+}
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
 // kWin, or kept for verify (part_defer)
 bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed_rows, std::string& err) {
@@ -400,7 +427,7 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
     w.put<int32_t>(T);
     w.put<int32_t>(logits_rows);
     w.put<int32_t>(seed_rows);
-    w.put_bytes(tk, (size_t) T * 4);
+    part_put_ids(w, p0, tk, T);
     const size_t raw = part_rows_hdr(w, p0, T, true, dl);
     const size_t at = w.b.size();
     w.b.resize(at + raw);
@@ -734,7 +761,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
         ptx.cap = need;
     }
     w.put<int64_t>(pos);
-    w.put_bytes(tk, (size_t) n * 4);
+    part_put_ids(w, pos, tk, n);
     if (!part_send(part::kChunks, w)) {
         err = "pool: the link failed";
         return false;
@@ -1114,7 +1141,9 @@ std::string part_session() {
                 std::vector<int> t((size_t) T);
                 std::memcpy(t.data(), tk, (size_t) T * 4);
                 part_cur = &pr;
+                part_unpack_ids(p0, t);
                 ok = forward(t.data(), T, lr, err, sr);
+                part_image_tags.clear();
                 part_cur = nullptr;
                 pp_mark(1);
             }
@@ -1227,12 +1256,14 @@ std::string part_session() {
                 std::memcpy(t.data(), tq, (size_t) n * 4);
                 halted = false;
                 fed_n = n;
+                part_unpack_ids(p0, t);
                 if (whole) run_ok = forward_chunks(t.data(), n, lr, err, snap, &fp, k0, k1, after, nullptr);
                 else {
                     part_plan_force = &fp;
                     run_ok = forward_chunks(t.data(), n, lr, err, snap, nullptr, 0, 0, after, ni >= 0 ? &inner : nullptr);
                     part_plan_force = nullptr;
                 }
+                part_image_tags.clear();
                 if (!run_ok && !halted) ok = false;
             }
             {   // (the run over here: the reader takes what the front still sends without holding it back)

@@ -1609,7 +1609,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<Pic>& pics = P.pics;
         {
             std::string e;
-            if (geni && mixed) e = "pictures are not read with two GPUs (--mixed-gpus) yet: start without it for them";
+            if (geni && mixed && !m.chain_vision()) e = "pictures are not read with two GPUs (--mixed-gpus) yet: start without it for them";
             else if (r.logprobs >= 0 && mixed)
                 e = "log-probabilities are not given with two GPUs (--mixed-gpus) yet: start without it for them";
             else if (geni && img_tok < 0) e = "this engine has no vision tower, so it cannot read pictures";

@@ -433,6 +433,8 @@ public:
     /// MAYA_MIXED_FRONT: this engine holds only the trunk's first layers, a second engine the rest (two GPUs of one
     /// PC): no pictures, log-probabilities or --parallel through it.
     bool pool_front() const;
+    /// GENI is only safe through a pool if all stages negotiated image routing.
+    bool chain_vision() const;
     /// The front's link failed (MAYA_MIXED_FRONT): the engine ends after the request (broken() is true).
     bool pool_lost() const;
     /// --mixed-plan: how many of the trunk's first layers (weights and every expert) fit the free VRAM of the first

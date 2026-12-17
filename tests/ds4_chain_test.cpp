@@ -142,7 +142,22 @@ struct Stage {
         std::fill(kv.begin(),kv.end(),chain.stage);
         std::fill(index.begin(),index.end(),chain.stage);
     }
+    std::vector<int64_t> image_rows;
+    bool pictures = false;
+    bool in_image(int64_t p) const {
+        return part_srv ? part_image_row(p) : pictures && p >= 3 && p <= 9;
+    }
+    void record(const int* t, int n) {
+        for (int i = 0; i < n; ++i) {
+            CHECK(t[i] >= 0 && t[i] < g.vocab);
+            if (in_image(pos+i)) {
+                CHECK(t[i] == chain.image_token);
+                image_rows.push_back(pos+i);
+            }
+        }
+    }
     bool forward(const int* t, int n, int lr, std::string& err, int sr) {
+        record(t,n);
         compute(n,part_cur);
         if (front_only && !part_window_out(pos,n,t,lr,sr,err)) return false;
         pos+=n; return true;
@@ -150,6 +165,7 @@ struct Stage {
     bool forward_chunks(const int* t, int n, int lr, std::string& err, int snap, const FeedPlan* fp,
                         int k0, int k1, int after, const std::vector<std::pair<int64_t,bool>>* inner) {
         CHECK(fp && k0==0 && k1==(int)fp->ends.size());
+        record(t,n);
         if (front_only && !part_chunks_begin(*fp,true,k0,k1,t,n,lr,snap,after,inner,chunk,err)) return false;
         Run run;
         for (int k=0;k<k1;++k) {
@@ -194,6 +210,33 @@ void exercise() {
     a.pc->close(); tb.join(); b.pc->close(); tc.join();
     CHECK(c.begins==1 && c.pins==1 && c.marks==1 && c.biases==1 && c.pen_n==42);
     CHECK(c.pos==2 && b.pos==2 && b.part_tx_bytes>17*92192 && a.part_tx_bytes>17*92192);
+}
+void vision(bool lookup) {
+    Stage a(0,true), b(15,true), c(30,false);
+    std::string err;
+    for (Stage* s : {&a,&b,&c}) {
+        s->chain.lookup=lookup;
+        CHECK(s->chain.set_image_token("129264",s->g.vocab,err));
+        CHECK(s->chain.version()==(lookup ? 5u : 4u));
+    }
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(a.link(b));
+    a.pictures=true;
+    int t[12]; std::fill_n(t,12,129264);   // same token, but only the real pixels carry image routing
+    CHECK(a.forward(t,2,0,err,0));
+    Stage::FeedPlan fp; fp.at=2; fp.ends={4,6}; fp.n=6;
+    CHECK(a.forward_chunks(t,6,0,err,0,&fp,0,2,0,nullptr));
+    CHECK(a.forward(t,4,1,err,0));
+    CHECK(a.sample(0,1,1,0,0,0)==112);
+    a.pictures=false;
+    a.reset();
+    CHECK(a.forward(t,4,1,err,0));
+    CHECK(a.sample(0,1,1,0,0,0)==104);
+    a.pc->close(); tb.join(); b.pc->close(); tc.join();
+    for (Stage* s : {&a,&b,&c}) {
+        CHECK(s->image_rows==std::vector<int64_t>({3,4,5,6,7,8,9}));
+        CHECK(s->part_image_tags.empty());
+    }
 }
 void suffix() {
     Stage a(0,true), b(15,true), c(30,false);
@@ -260,6 +303,18 @@ int main() {
         }
     }
     exercise();
+    vision(false);
+    vision(true);
+    for (auto token : {"0", "-1", "129280", "129264x", "123456789123456789123456789"}) {
+        Stage a(0,true);
+        CHECK(!a.chain.set_image_token(token,a.g.vocab,err));
+    }
+    for (int id : {-1,129263}) {
+        Stage b(15,true), c(30,false);
+        b.chain.image_token=129264;
+        c.chain.image_token=id;
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
+    }
     suffix();
     failure();
     {

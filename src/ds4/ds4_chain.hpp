@@ -9,7 +9,20 @@ struct Chain {
     int first = 0, second = 0, stage = 0;   // stages 1..3; 0 preserves the original two-peer protocol
     bool lookup = false;   // suffix lookup: all stages must reserve rollback buffers
     bool enabled() const { return stage != 0; }
-    uint32_t version() const { return enabled() ? (lookup ? 3u : 2u) : 1u; }
+    int image_token = -1;   // v4/v5: the tower stays on the front, image row tags follow the tokens
+    bool vision() const { return enabled() && image_token >= 0; }
+    uint32_t version() const { return !enabled() ? 1u : (vision() ? 4u : 2u) + (lookup ? 1u : 0u); }
+    bool set_image_token(const char* s, int vocab, std::string& err) {
+        if (!s || !*s) return true;
+        int64_t id = 0;
+        while (*s >= '0' && *s <= '9' && id < vocab) id = id * 10 + (*s++ - '0');
+        if (*s || id <= 0 || id >= vocab || !enabled()) {
+            err = "MAYA_DS4_CHAIN_IMAGE_TOKEN needs a valid image token ID and MAYA_DS4_CHAIN";
+            return false;
+        }
+        image_token = (int) id;
+        return true;
+    }
     bool relay() const { return stage == 2; }
     int end(int nl) const { return stage == 1 ? first : relay() ? second : nl; }
 
@@ -52,10 +65,12 @@ struct Chain {
         w.put<int32_t>(first);
         w.put<int32_t>(second);
         w.put<int32_t>(stage);
+        if (vision()) w.put<int32_t>(image_token);
     }
     bool matches(Reader& r, int direction) const {
         if (!enabled()) return true;
         const int a = r.get<int32_t>(), b = r.get<int32_t>(), peer = r.get<int32_t>();
+        if (vision() && r.get<int32_t>() != image_token) return false;
         return !r.bad && a == first && b == second && peer == stage + direction;
     }
 };

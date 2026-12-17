@@ -4051,6 +4051,19 @@ struct Model::Impl {
         g.from(pk);
         if (!chain.configure(std::getenv("MAYA_DS4_CHAIN"), g.nl, part_lo, !o.remote_part.empty(), o.dspark,
                              o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err)) return false;
+        if (!chain.set_image_token(std::getenv("MAYA_DS4_CHAIN_IMAGE_TOKEN"), g.vocab, err)) return false;
+        if (chain.vision()) {
+            if (part_srv) o.vision = false;   // consume row tags and activations, never load a second tower
+            else if (o.vision && pk.num("image_token_id", -1) != chain.image_token) {
+                err = "MAYA_DS4_CHAIN_IMAGE_TOKEN disagrees with the vision pack";
+                return false;
+            }
+            for (int i = part_lo; i < chain.end(g.nl); ++i)
+                if (!pk.get("layers." + std::to_string(i) + ".ffn.gate.bias_vl")) {
+                    err = "chain vision needs image routing biases for every layer";
+                    return false;
+                }
+        }
         if (chain.enabled()) {
             chain.lookup = o.lookup;
             part_hi = chain.end(g.nl);
@@ -7811,7 +7824,7 @@ struct Model::Impl {
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
                       gate(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
-                      (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
+                      (l.mtp || (img_tok < 0 && !chain.vision()) || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
                       mat(d, P + "ffn.shared_experts.w1", l.s1, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn) &&
                       mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.ffn) &&
@@ -12434,15 +12447,17 @@ struct Model::Impl {
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
         return r != nullptr ? r : token_row(tk);
     }
-    bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
+    bool in_image(int64_t p) const {
+        return part_image_row(p) || (img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr);
+    }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
     int32_t ctok(int64_t p, int tk) const {
-        if (tk == img_tok && image_row(p) != nullptr) return -1;
+        if (part_image_row(p) || (tk == img_tok && image_row(p) != nullptr)) return -1;
         return tk < pk.eg_vocab ? pk.eg_map[(size_t) tk] : 0;
     }
     // a chunk's image rows (route()'s bits); false: none
     bool vl_bits(int64_t p0, int T, VlBits& b) const {
-        if (imgs.empty()) return false;
+        if (imgs.empty() && part_image_tags.empty()) return false;
         std::memset(&b, 0, sizeof b);
         bool any = false;
         for (int t = 0; t < T && t < kVlRows; ++t)
@@ -28296,6 +28311,7 @@ bool Model::part_serve(int port, std::string& err) { return p_->part_serve(port,
 bool Model::rhelper_serve(std::string& err) { return p_->rhelper_serve(err); }
 std::string Model::pool_line() const { return p_->pc != nullptr && !p_->part_srv ? p_->part_stats() : std::string(); }
 bool Model::pool_front() const { return p_->front_only; }
+bool Model::chain_vision() const { return p_->chain.vision(); }
 bool Model::pool_lost() const { return p_->front_dead; }
 int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb, std::string& msg, std::string& err) {
     Pack pk;
