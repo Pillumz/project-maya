@@ -31,6 +31,12 @@ The relay owns independent upstream and downstream links. A failed downstream li
 
 Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The default planner uses the routing profile and the available memory at startup. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
 
+## Opt-in 1214 prefill transport
+
+Set `MAYA_DS4_CHAIN_PREFILL_H` identically on **all three** stages. Unset or `fp32` preserves the original protocol. `bf16` rounds only prefill `h` (nearest, ties to even) and transmits BF16; `round` does the same rounding but transmits FP32 for a quality control. Both experiments require positive acknowledgement on each link. Restart the entire chain without saved state for each mode, including rollback to FP32. Never mix sessions or reuse a prefix across modes.
+
+Both chunk and prompt-window paths (even a one-token feed) opt in. Decode steps, verify and rollback stay unchanged. On the 1214 test geometry the hand-off shrinks from 92,192 to 51,232 bytes per transmitted row, excluding KV and headers. CPU conversion runs after D2H on the sender and before H2D on the receiver. Budget for one transient compressed frame in addition to the original receive buffers. With `MAYA_MIXED_TRACE=1` inspect `pack_ms`, `unpack_ms`, `nonfinite`, `slot_wait_ms`, `chunk_wait_ms` and each hop's `tx_bytes`. Timings overlap; measure end-to-end latency and quality separately.
+
 ## Opt-in 1214 pictures
 
 Keep the default text launch unless testing the entire chain. For 1214, use

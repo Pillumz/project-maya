@@ -46,7 +46,7 @@ struct Stage {
     struct Layer { int dev=0, src=-1, ik_src=-1; } L[40];
     struct Src { int layer, ratio; uint8_t* ckv[1]; uint8_t* ik[1]; int cap=256; };
     std::vector<Src> srcs;
-    struct Xfer { int n; size_t bytes[1]; uint8_t* src[1]; uint8_t* dst[1]; };
+    struct Xfer { int n; size_t bytes[4]; uint8_t* src[4]; uint8_t* dst[4]; };
     struct FeedPlan { int64_t at=0; int n=0, logits_rows=0, slot=0, skip=0, cut_k=0, cut_r=0;
         std::vector<int> ends, cone; };
     struct Chunk {} c;
@@ -68,7 +68,13 @@ struct Stage {
     bool halloc(uint8_t*& p, size_t n, std::string&) {
         pinned.emplace_back(new uint8_t[n]); p = pinned.back().get(); return true;
     }
-    Xfer hand_xfer(void*, Dev&, int n, bool) { return {1, {n*part_hand_row()}, {rows.data()}, {rows.data()}}; }
+    Xfer hand_xfer(void*, Dev&, int n, bool) {
+        Xfer x{4, {n*part_h_row(), (size_t)n*32, n*topk_stride()*4, n*cand_stride()*4}, {}, {}};
+        auto p=rows.data();
+        for (int i=0;i<4;++i) { x.src[i]=x.dst[i]=p; p+=x.bytes[i]; }
+        CHECK(p==rows.data()+n*part_hand_row());
+        return x;
+    }
     Xfer chunk_xfer(void*, Chunk&, int n, bool b) { return hand_xfer(nullptr, devs[0], n, b); }
     void rollback(int64_t at, int n, int keep) {
         CHECK(pos==at+n && keep>0 && keep<=n);
@@ -122,7 +128,7 @@ struct Stage {
         seed_rings();
         return true;
     }
-    bool feed_windows(...) { std::abort(); }
+    bool feed_windows(const int*, int, int, std::string&) { std::abort(); }
     bool forward_chunks(int*, int, int, std::string&) { std::abort(); }
     void reset() {
         pos=0; toks.clear(); part_clear_draft();
@@ -216,12 +222,15 @@ struct Stage {
         return part_connect(e);
     }
     // The middle stage must send its own result, not relay the incoming activation or KV unchanged.
-    void compute(int n, const PartRows* in) {
+    void compute(int n, const PartRows* in, bool prefill=false) {
         std::string err;
         if (in) {
             CHECK(part_src_h2d(*in,0,0,err));
             CHECK(part_hand_h2d(*in,hand_xfer(nullptr,devs[0],n,false),n,0,err));
-            CHECK(rows[0]==chain.stage-1 && rows[n*part_hand_row()-1]==chain.stage-1);
+            const int prev=chain.stage-1;
+            CHECK(rows[0]==(prefill && chain.lossy() ? 0 : prev));
+            CHECK(rows[2]==prev && rows[n*part_h_row()-1]==prev);
+            CHECK(rows[n*part_h_row()]==prev && rows[n*part_hand_row()-1]==prev);
             CHECK(in->src.size()==1 && in->src[0].sidx==chain.stage);
             if (in->src[0].ng) CHECK(in->src[0].ckv[0]==chain.stage-1 && in->src[0].ik[0]==chain.stage-1);
         }
@@ -243,10 +252,10 @@ struct Stage {
             }
         }
     }
-    bool forward(const int* t, int n, int lr, std::string& err, int sr) {
+    bool forward(const int* t, int n, int lr, std::string& err, int sr, bool prefill=false) {
         record(t,n);
-        compute(n,part_cur);
-        if (front_only && !part_window_out(pos,n,t,lr,sr,err)) return false;
+        compute(n,part_cur,prefill);
+        if (front_only && !part_window_out(pos,n,t,lr,sr,err,prefill)) return false;
         pos+=n;
         if (sr!=0) seed_rings();
         return true;
@@ -260,8 +269,8 @@ struct Stage {
         for (int k=0;k<k1;++k) {
             const int count=fp->ends[k]-(k ? fp->ends[k-1] : 0);
             run.p0.push_back(pos); run.T.push_back(count);
-            if (part_srv) CHECK(part_chunk_in(k,err));
-            compute(count,part_srv ? prx_hold[k%2].get() : nullptr);
+            if (part_srv && !part_chunk_in(run,k,err)) return false;
+            compute(count,part_srv ? prx_hold[k%2].get() : nullptr,true);
             if (front_only) CHECK(part_chunk_out(devs[0],0,c,run,k,0,err));
             pos+=count;
         }
@@ -313,12 +322,13 @@ void startup_barrier() {
     CHECK(fs::remove_all(root)==3);
 }
 
-void exercise() {
+std::array<int64_t,2> exercise(const char* mode) {
     Stage a(0,true), b(15,true), c(30,false);
+    std::string err;
+    for (auto s : {&a,&b,&c}) CHECK(s->chain.configure_prefill(mode,err));
     auto tc=c.serve_one(); CHECK(b.link(c));
     auto tb=b.serve_one(); CHECK(a.link(b));
     CHECK(a.part_hand_row()==92192);
-    std::string err;
     a.part_mirror(part::kBegin,{});
     a.part_mirror(part::kPin,{});
     a.mark(true);
@@ -334,10 +344,12 @@ void exercise() {
     CHECK(a.sample(0,1,1,0,0,0)==116);
     CHECK(a.part_restore_check(15,a.restore(15),15));
     CHECK(a.sample(0,1,1,0,0,0)==115);
-    a.reset(); CHECK(a.forward(t,2,1,err,0)); CHECK(a.sample(0,1,1,0,0,0)==102);
+    a.reset(); CHECK(a.forward(t,1,0,err,-1,true)); CHECK(a.forward(t,2,1,err,-1,true));
+    CHECK(a.sample(0,1,1,0,0,0)==103);
     a.pc->close(); tb.join(); b.pc->close(); tc.join();
     CHECK(c.begins==1 && c.pins==1 && c.marks==1 && c.biases==1 && c.pen_n==42);
-    CHECK(c.pos==2 && b.pos==2 && b.part_tx_bytes>17*92192 && a.part_tx_bytes>17*92192);
+    CHECK(c.pos==3 && b.pos==3 && b.part_tx_bytes>18*51232 && a.part_tx_bytes>18*51232);
+    return {a.part_tx_bytes,b.part_tx_bytes};
 }
 void vision(bool lookup) {
     Stage a(0,true), b(15,true), c(30,false);
@@ -366,13 +378,14 @@ void vision(bool lookup) {
         CHECK(s->part_image_tags.empty());
     }
 }
-void suffix(bool prefix) {
+void suffix(bool prefix, const char* mode=nullptr) {
     Stage a(0,true), b(15,true), c(30,false);
+    std::string err;
+    for (auto s : {&a,&b,&c}) CHECK(s->chain.configure_prefill(mode,err));
     a.chain.lookup=b.chain.lookup=c.chain.lookup=true;
     a.chain.prefix=b.chain.prefix=c.chain.prefix=prefix;
     auto tc=c.serve_one(); CHECK(b.link(c));
     auto tb=b.serve_one(); CHECK(a.link(b));
-    std::string err;
     int64_t expected=0;
     for (int keep : {0,1,3,2}) {
         std::vector<int> ids={80,81,82};
@@ -386,13 +399,14 @@ void suffix(bool prefix) {
     a.pc->close(); tb.join(); b.pc->close(); tc.join();
     CHECK(b.pos==expected && c.pos==expected);
 }
-void dspark(bool lookup) {
+void dspark(bool lookup, const char* mode=nullptr) {
     Stage a(0,true,"15,25",true), b(15,true,"15,25",true), c(25,false,"15,25",true);
     a.chain.lookup=b.chain.lookup=c.chain.lookup=lookup;
+    std::string err;
+    for (auto s : {&a,&b,&c}) CHECK(s->chain.configure_prefill(mode,err));
     auto tc=c.serve_one(); CHECK(b.link(c));
     auto tb=b.serve_one(); CHECK(a.link(b));
     a.part_mirror(part::kBegin,{});
-    std::string err;
     int y=77;
     int64_t expected=0;
     std::vector<int> ids;
@@ -616,6 +630,122 @@ void draft_prefix_guards() {
         auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join();
     }
 }
+void prefill_bits() {
+    constexpr uint32_t input[]={0,0x80000000,0x00008000,0x00008001,0x007fffff,0x3f807fff,
+        0x3f808000,0x3f808001,0x3f818000,0xbf818000,0x7f7fffff,0x7f800000,0xff800000,0x7f800001,0xffffffff};
+    constexpr uint16_t output[]={0,0x8000,0,1,0x0080,0x3f80,0x3f80,0x3f81,0x3f82,0xbf82,
+        0x7f80,0x7f80,0xff80,0x7fc0,0xffff};
+    uint8_t wire[sizeof(input)+1], control[sizeof(input)+1], got[sizeof(input)+1];
+    std::memcpy(wire+1,input,sizeof(input)); std::memcpy(control+1,input,sizeof(input));
+    CHECK(part::pack_prefill_h(wire+1,std::size(input),true)==5);
+    CHECK(part::pack_prefill_h(control+1,std::size(input),false)==5);
+    CHECK(!std::memcmp(wire+1,output,sizeof(output)));
+    part::unpack_prefill_h(got+1,wire+1,std::size(input));
+    CHECK(!std::memcmp(got+1,control+1,sizeof(input)));
+    for (uint32_t i=0;i<65536;++i) {
+        if ((i&0x7fff)>0x7f80) continue;
+        CHECK(part::prefill_bf16(i<<16)==i);
+        if ((i&0x7fff)<0x7f80) CHECK(part::prefill_bf16((i<<16)|0x8000)==i+(i&1));
+    }
+}
+
+// Distinct planes and an unaligned payload. Verify every byte, including rows
+// omitted from each plane, and that KV/index rows are not sliced at r0.
+void prefill_frame(const char* mode, int r0, bool hand) {
+    Stage a(0,true), b(15,true);
+    std::string err;
+    for (auto s : {&a,&b}) CHECK(s->chain.configure_prefill(mode,err));
+    a.part_src_list(a.part_hi);
+    constexpr int T=4;
+    const int sent=hand ? T-r0 : 0;
+    for (auto v : {&a.rows,&a.kv,&a.index})
+        for (size_t i=0;i<v->size();++i) (*v)[i]=(uint8_t)(i*73+i/251);
+    auto src=a.chunk_xfer(nullptr,a.c,T,true), dst=b.chunk_xfer(nullptr,b.c,T,false);
+    for (size_t i=0;i<src.bytes[0];i+=4) {
+        uint32_t bits=0x3f800000u+(uint32_t)i+0x8001;
+        std::memcpy(src.src[0]+i,&bits,4);
+    }
+    part::Writer w;
+    const size_t raw=a.part_rows_hdr(w,0,T,hand,0,r0);
+    const size_t header=w.b.size();
+    w.b.resize(header+raw);
+    CHECK(a.part_rows_d2h(w.b.data()+header,0,T,hand ? &src : nullptr,0,0,err,r0));
+    const auto original=w.b;
+    const size_t wire=a.part_pack_prefill(w.b.data()+header,raw,sent);
+    w.b.resize(header+wire);
+    CHECK(wire==2*(a.ckv_rb()+a.ik_rb())+sent*(a.chain.compressed() ? 51232 : 92192));
+    if (!a.chain.lossy() || !hand) CHECK(original==w.b);
+    auto parses=[&](const std::vector<uint8_t>& bytes, bool prefill=true) {
+        Stage::PartRows pr; part::Reader r(bytes); return b.part_rows_parse(r,pr,prefill);
+    };
+    w.b.push_back(0); CHECK(!parses(w.b)); w.b.pop_back();
+    const auto last=w.b.back(); w.b.pop_back(); CHECK(!parses(w.b)); w.b.push_back(last);
+    if (hand && a.chain.compressed()) CHECK(!parses(original) && !parses(w.b,false));
+    auto bad=w.b;
+    std::memcpy(bad.data()+header-4,&T,4); CHECK(!parses(bad));
+    Stage::PartRows pr; part::Reader r(w.b);
+    CHECK(b.part_rows_parse(r,pr,true) && r.at==r.n && pr.T==(hand ? T : 0) && pr.r0==r0);
+    if (pr.expanded) std::vector<uint8_t>().swap(w.b);   // reader releases the TCP buffer
+    CHECK(b.part_src_h2d(pr,0,0,err));
+    CHECK(!std::memcmp(a.srcs[2].ckv[0],b.srcs[2].ckv[0],2*a.ckv_rb()));
+    CHECK(!std::memcmp(a.srcs[2].ik[0],b.srcs[2].ik[0],2*a.ik_rb()));
+    if (!hand) { CHECK(!pr.hand); return; }
+    std::fill(b.rows.begin(),b.rows.end(),0xa5);
+    CHECK(b.part_hand_h2d(pr,dst,T,0,err));
+    for (int i=0;i<4;++i) {
+        const size_t skip=src.bytes[i]/T*r0;
+        CHECK(std::all_of(dst.dst[i],dst.dst[i]+skip,[](uint8_t x){return x==0xa5;}));
+        if (i==0 && a.chain.lossy()) {
+            for (size_t j=skip;j<src.bytes[i];j+=4) {
+                uint32_t bits=0, actual=0;
+                std::memcpy(&bits,src.src[i]+j,4); std::memcpy(&actual,dst.dst[i]+j,4);
+                CHECK(actual==((bits+0x8000u)&0xffff0000u));   // odd low bits: never a tie
+            }
+        } else CHECK(!std::memcmp(src.src[i]+skip,dst.dst[i]+skip,src.bytes[i]-skip));
+    }
+}
+
+void prefill_guards() {
+    std::string err;
+    CHECK(!part::Chain().configure_prefill("bf16",err));
+    Stage front(0,true);
+    CHECK(!front.chain.configure_prefill("auto",err));
+    for (auto mode : {"fp32","round","bf16"}) {
+        prefill_frame(mode,0,false);
+        for (int r0 : {0,1,3}) prefill_frame(mode,r0,true);
+        Stage b(15,true), c(30,false);
+        CHECK(b.chain.configure_prefill(mode,err));
+        CHECK(c.chain.configure_prefill(b.chain.compressed() ? "round" : "bf16",err));
+        part::Writer ack; c.chain.write(ack);
+        part::Reader mismatch(ack.b); CHECK(!b.chain.matches(mismatch,1));
+        ack.b.resize(12); part::Reader legacy(ack.b); CHECK(b.chain.matches(legacy,1)==!b.chain.lossy());
+        auto tc=c.serve_one(); CHECK(!b.link(c)); tc.join(); CHECK(c.pos==0);
+    }
+    // A compatible downstream link must not permit a legacy front to join.
+    Stage b(15,true), c(30,false);
+    CHECK(b.chain.configure_prefill("bf16",err) && c.chain.configure_prefill("bf16",err));
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    auto tb=b.serve_one(); CHECK(!front.link(b)); tb.join();
+    b.pc->close(); tc.join(); CHECK(c.pos==0);
+}
+
+void prefill_disconnect() {
+    Stage b(15,true), c(30,false);
+    std::string err;
+    CHECK(b.chain.configure_prefill("bf16",err) && c.chain.configure_prefill("bf16",err));
+    auto tc=c.serve_one(); CHECK(b.link(c));
+    Stage::FeedPlan fp; fp.ends={4,7}; fp.n=7;
+    int t[7]={};
+    CHECK(b.part_chunks_begin(fp,true,0,2,t,7,1,0,0,nullptr,b.chunk,err));
+    b.compute(4,nullptr,true);
+    Stage::Run run{{4},{0}};
+    CHECK(b.part_chunk_out(b.devs[0],0,b.c,run,0,0,err));
+    { std::lock_guard<std::mutex> lk(b.ptx.mu); b.ptx.done=true; }
+    b.ptx.cv.notify_one(); b.ptx.th.join(); CHECK(!b.ptx.bad);
+    b.pc->close();   // no second frame, no end marker: both chunk and outer run must wake
+    tc.join(); CHECK(c.pos==4);
+}
+
 void failure() {
     Stage a(0,true), b(15,true), c(30,false);
     c.fail_sample=true;
@@ -688,7 +818,13 @@ int main() {
     draft_prefix(false);
     draft_prefix(true);
     startup_barrier();
-    exercise();
+    prefill_bits();
+    prefill_guards();
+    prefill_disconnect();
+    const auto baseline=exercise(nullptr), rounded=exercise("round"), compressed=exercise("bf16");
+    CHECK(rounded==baseline);
+    for (int hop : {0,1}) CHECK(baseline[hop]-compressed[hop]==18*40960);
+    suffix(true,"bf16");
     vision(false);
     vision(true);
     for (auto token : {"0", "-1", "129280", "129264x", "123456789123456789123456789"}) {
@@ -717,6 +853,7 @@ int main() {
     dspark_guards();
     dspark(false);
     dspark(true);
+    dspark(false,"bf16");
     for (int fail : {-1,0,1}) dspark_failure(fail);
     failure();
     {

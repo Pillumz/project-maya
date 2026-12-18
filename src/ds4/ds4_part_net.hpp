@@ -35,6 +35,7 @@ enum Op : uint32_t {
     kChunkShm = 20,  // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
     kPrefixKeep = 21,  // v7/v8 only: exact shared token IDs, never model state
     kPrefixTake = 22,
+    kPrefillWin = 23,  // opted-in chains only: feed window (even one row), never step or verify
     kReply = 100,
 };
 

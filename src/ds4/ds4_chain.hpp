@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ds4_part_net.hpp"
+#include "ds4_prefill_h.hpp"
 #include "ds4_chain_prefix.hpp"
 #include <chrono>
 #include <filesystem>
@@ -25,6 +26,24 @@ struct Chain {
         if (!enabled()) return 1u;
         if (dspark) return prefix ? 9u : 6u;
         return (prefix ? 7u : vision() ? 4u : 2u) + (lookup ? 1u : 0u);
+    }
+    // The low byte still describes the base protocol (v2..v9). Neither a legacy
+    // peer nor a different experiment may acknowledge a lossy session.
+    enum class PrefillH : uint32_t { fp32, bf16, round };
+    PrefillH prefill_h = PrefillH::fp32;
+    bool lossy() const { return prefill_h != PrefillH::fp32; }
+    bool compressed() const { return prefill_h == PrefillH::bf16; }
+    const char* prefill_name() const { return compressed() ? "bf16" : lossy() ? "round" : "fp32"; }
+    uint32_t wire_version() const { return version() | ((uint32_t) prefill_h << 8); }
+    bool configure_prefill(const char* mode, std::string& err) {
+        if (!mode || !std::strcmp(mode, "fp32")) prefill_h = PrefillH::fp32;
+        else if (enabled() && !std::strcmp(mode, "bf16")) prefill_h = PrefillH::bf16;
+        else if (enabled() && !std::strcmp(mode, "round")) prefill_h = PrefillH::round;
+        else {
+            err = "MAYA_DS4_CHAIN_PREFILL_H expects fp32 (default), or bf16/round with MAYA_DS4_CHAIN";
+            return false;
+        }
+        return true;
     }
     bool set_image_token(const char* s, int vocab, std::string& err) {
         if (!s || !*s) return true;
@@ -176,6 +195,7 @@ struct Chain {
         if (vision()) w.put<int32_t>(image_token);
         if (dspark) w.put<int32_t>(lookup ? 1 : 0);
         if (prefix) w.put<uint32_t>(version());   // require an explicit v7/v8/v9 acknowledgement
+        if (lossy()) w.put<uint32_t>(wire_version());   // explicit mode in both hello and ack
     }
     bool matches(Reader& r, int direction) const {
         if (!enabled()) return true;
@@ -183,7 +203,8 @@ struct Chain {
         if (vision() && r.get<int32_t>() != image_token) return false;
         if (dspark && r.get<int32_t>() != (lookup ? 1 : 0)) return false;
         if (prefix && r.get<uint32_t>() != version()) return false;
-        if (dspark && r.at != r.n) return false;
+        if (lossy() && r.get<uint32_t>() != wire_version()) return false;
+        if (r.at != r.n) return false;
         return !r.bad && a == first && b == second && peer == stage + direction;
     }
 };

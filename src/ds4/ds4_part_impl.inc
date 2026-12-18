@@ -1,8 +1,8 @@
 // src/ds4/ds4_part_impl.inc - inside Model::Impl: the pool.  Two PCs run one model: the front (the PC the server
 // talks to) runs the trunk's layers [0, K), the part server the layers [K, nl), the head, the sampling and the DSpark
 // drafter.  Every window's and chunk's rows leaving layer K - 1 (the hand-off a layer split passes between GPUs: the
-// streams, pre, the index picks and the candidates, F32 as computed - bit for bit what the next layer would read on
-// one PC) go to the part with the new rows of the KV sources its layers read; the part sends back what the front needs
+// streams, pre, the index picks and the candidates, unchanged except for an optional 1214 chain prefill h rounding)
+// go to the part with the new rows of the KV sources its layers read; the part sends back what the front needs
 // (a sampled token, a verify's verdict and the next round's drafts).  Each side keeps its own layers' state; every
 // call that changes the state (windows, runs of chunks, a verify's undo, checkpoints, restore points, reset) is made on
 // both, in order, so the two halves always hold the same positions.  A link that fails or times out: the front drops
@@ -60,7 +60,8 @@ struct PartTx {
     cudaEvent_t ev[2] = {nullptr, nullptr};
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::array<int64_t, 4>> q;   // k, slot, hdr index, raw bytes
+    struct Job { int slot; size_t hdr, raw, hand_rows; };
+    std::deque<Job> q;
     std::vector<std::vector<uint8_t>> hdr;  // a header a chunk
     std::atomic<int> busy[2];
     std::atomic<bool> bad{false};
@@ -68,7 +69,7 @@ struct PartTx {
     std::thread th;
     std::string err;
     int dev_id = 0;
-    double send_ms = 0;
+    double send_ms = 0, slot_wait_ms = 0;
     bool shm = false;   // the slots are the shared block's (pshm): the part copies the rows out of them itself
 } ptx;
 // a front and its part on one PC: the block of host memory both map (the front: created and pinned; the part: opened)
@@ -80,6 +81,7 @@ static bool part_trace() {   // MAYA_MIXED_TRACE=1: a line a prompt run on each 
 // a part server's input: the frame being read, its sources' rows and its hand-off rows
 struct PartRows {
     std::vector<uint8_t> buf;
+    std::unique_ptr<uint8_t[]> expanded;   // BF16: replaces buf, same lifetime through async H2D
     struct S {
         int sidx;
         int64_t g_first;
@@ -155,7 +157,24 @@ static bool part_skip_dense() {
     return on;
 }
 bool part_link() const { return pc != nullptr && pc->ok() && part_hi < g.nl; }
-size_t part_hand_row() const { return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+// Pinned slots and all device transfers always use the original FP32 layout.
+size_t part_h_row() const { return (size_t) g.hc * g.dim * 4; }
+size_t part_hand_row() const { return part_h_row() + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+size_t part_prefill_row() const { return part_hand_row() - (chain.compressed() ? part_h_row() / 2 : 0); }
+// The hand-off is the last block: all h rows, then all pre, topk and cand rows.
+// The caller exclusively owns the slot until send_frame returns.
+size_t part_pack_prefill(uint8_t* data, size_t bytes, size_t rows) const {
+    if (!chain.lossy() || !rows) return bytes;
+    const double start = now_ms();
+    const size_t nh = rows * part_h_row(), hand = rows * part_hand_row();
+    uint8_t* h = data + (bytes - hand);
+    const size_t nonfinite = part::pack_prefill_h(h, nh / 4, chain.compressed());
+    if (chain.compressed()) std::memmove(h + nh / 2, h + nh, hand - nh);
+    if (part_trace() || nonfinite)
+        std::fprintf(stderr, "ds4 chain: stage=%d op=pack_h prefill_h=%s rows=%zu nonfinite=%zu pack_ms=%.3f\n",
+                     chain.stage, chain.prefill_name(), rows, nonfinite, now_ms() - start);
+    return bytes - (chain.compressed() ? nh / 2 : 0);
+}
 bool part_src_used_from(int index, int from) const {
     for (int il = from; il < g.nl; ++il)
         if (L[(size_t) il].src == index || L[(size_t) il].ik_src == index) return true;
@@ -180,7 +199,7 @@ void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
     g_first = p0 / sr.ratio;
     ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
 }
-// the header of a rows block (sources, then the hand-off of T rows or none) and its raw bytes
+// the header of a rows block and its staging bytes, before any sender-side compression
 size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0) const {
     size_t raw = 0;
     w.put<uint32_t>((uint32_t) part_srcs.size());
@@ -232,8 +251,9 @@ bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, c
     return true;
 }
 // a part server: a rows block read from r (pointers into its frame)
-bool part_rows_parse(part::Reader& r, PartRows& pr) {
+bool part_rows_parse(part::Reader& r, PartRows& pr, bool prefill = false) {
     const uint32_t ns = r.get<uint32_t>();
+    if (ns > srcs.size()) return false;
     struct M {
         int sidx;
         int64_t gf;
@@ -252,7 +272,8 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     }
     pr.T = r.get<int32_t>();
     pr.r0 = r.get<int32_t>();
-    if (r.bad || pr.T < 0 || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T)) return false;
+    if (r.bad || pr.T < 0 || pr.T > o.max_context || pr.r0 < 0 || (pr.T ? pr.r0 >= pr.T : pr.r0 != 0)) return false;
+    const uint8_t* sources = r.p + r.at;
     pr.src.clear();
     for (const M& m : ms) {
         if (m.sidx < 0 || m.sidx >= (int) srcs.size() || m.gf < 0 || m.ng < 0 ||
@@ -262,8 +283,30 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
         if (m.hi) s.ik = r.bytes((size_t) m.ng * ik_rb());
         pr.src.push_back(s);
     }
-    pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row()) : nullptr;
-    return !r.bad;
+    const size_t rows = (size_t) (pr.T - pr.r0);
+    const size_t stride = prefill ? part_prefill_row() : part_hand_row();
+    if (r.bad || rows > (r.n - r.at) / stride || rows * stride != r.n - r.at) return false;
+    pr.hand = rows ? r.bytes(rows * stride) : nullptr;
+    if (rows && prefill && chain.compressed()) {
+        // Restore the original layout on the reader thread, before queuing the chunk.
+        // Copy the source rows too so no pointer retains the compressed TCP buffer.
+        const double start = now_ms();
+        const size_t kv = (size_t) (pr.hand - sources), nh = rows * part_h_row();
+        pr.expanded.reset(new uint8_t[kv + rows * part_hand_row()]);
+        uint8_t* base = pr.expanded.get();
+        std::memcpy(base, sources, kv);
+        for (auto& s : pr.src) {
+            if (s.ckv) s.ckv = base + (s.ckv - sources);
+            if (s.ik) s.ik = base + (s.ik - sources);
+        }
+        part::unpack_prefill_h(base + kv, pr.hand, nh / 4);
+        std::memcpy(base + kv + nh, pr.hand + nh / 2, rows * part_hand_row() - nh);
+        pr.hand = base + kv;
+        if (part_trace())
+            std::fprintf(stderr, "ds4 chain: stage=%d op=unpack_h rows=%zu unpack_ms=%.3f\n",
+                         chain.stage, rows, now_ms() - start);
+    }
+    return true;
 }
 // a part server: the sources' rows of pr into this device's copies (before the first layer reads them)
 bool part_src_h2d(const PartRows& pr, int di, cudaStream_t s, std::string& err) {
@@ -357,7 +400,7 @@ bool part_connect(std::string& err) {
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
     part::Writer w;
-    w.put<uint32_t>(chain.version());
+    w.put<uint32_t>(chain.wire_version());
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
@@ -386,7 +429,7 @@ bool part_connect(std::string& err) {
         return false;
     }
     if (!chain.matches(r, 1)) {
-        err = "pool: downstream did not acknowledge this chain and stage";
+        err = "pool: downstream did not acknowledge this chain, prefill format and stage";
         pc->close();
         return false;
     }
@@ -436,8 +479,8 @@ void part_unpack_ids(int64_t p0, std::vector<int>& ids) {
     }
 }
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
-// kWin, or kept for verify (part_defer)
-bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed_rows, std::string& err) {
+// kWin (kPrefillWin for negotiated prompt windows), or kept for verify (part_defer)
+bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed_rows, std::string& err, bool prefill) {
     const int dl = L[(size_t) part_hi - 1].dev;
     Dev& d = devs[(size_t) dl];
     cudaSetDevice(d.id);
@@ -459,7 +502,9 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
         part_w = std::move(w);
         return true;
     }
-    if (!part_send(part::kWin, w)) {
+    const bool convert = prefill && chain.lossy();
+    if (convert) w.b.resize(at + part_pack_prefill(w.b.data() + at, raw, T));
+    if (!part_send(convert ? part::kPrefillWin : part::kWin, w)) {
         err = "pool: the link failed";
         return false;
     }
@@ -862,7 +907,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
     ptx.q.clear();
     ptx.hdr.clear();
     ptx.hdr.reserve(fp.ends.size() + 1);
-    ptx.send_ms = 0;
+    ptx.send_ms = ptx.slot_wait_ms = 0;
     ptx.dev_id = devs[(size_t) dl].id;
     ptx.th = std::thread([this] { part_tx_loop(); });
     return true;
@@ -870,7 +915,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
 void part_tx_loop() {
     cudaSetDevice(ptx.dev_id);
     for (;;) {
-        std::array<int64_t, 4> j;
+        PartTx::Job j;
         {
             std::unique_lock<std::mutex> lk(ptx.mu);
             ptx.cv.wait(lk, [this] { return !ptx.q.empty() || ptx.done; });
@@ -878,7 +923,7 @@ void part_tx_loop() {
             j = ptx.q.front();
             ptx.q.pop_front();
         }
-        const int sl = (int) j[1];
+        const int sl = j.slot;
         if (!ptx.bad.load()) {
             if (cudaEventSynchronize(ptx.ev[sl]) != cudaSuccess) {
                 ptx.err = "pool: a chunk's rows could not be read back";
@@ -887,14 +932,15 @@ void part_tx_loop() {
                 std::vector<uint8_t> h;
                 {   // (the sender's own copy: the devices' thread adds headers meanwhile)
                     std::lock_guard<std::mutex> lk(ptx.mu);
-                    h = ptx.hdr[(size_t) j[2]];
+                    h = ptx.hdr[j.hdr];
                 }
+                const size_t wire = part_pack_prefill(ptx.slot[sl], j.raw, j.hand_rows);
                 const double t0 = now_ms();
                 if (ptx.shm) {   // (the rows wait in the block: the part copies them out and frees the slot)
                     pshm.set_full(sl, true);
                     part::Writer w;
                     w.put<int32_t>(sl);
-                    w.put<uint64_t>((uint64_t) j[3]);
+                    w.put<uint64_t>(wire);
                     if (!pc->send_frame(part::kChunkShm, w.b.data(), w.b.size(), h.data(), h.size())) {
                         ptx.err = "pool: sending a chunk: " + pc->last_error();
                         ptx.bad.store(true);
@@ -907,12 +953,12 @@ void part_tx_loop() {
                         }
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
-                } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], (size_t) j[3])) {
+                } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], wire)) {
                     ptx.err = "pool: sending a chunk: " + pc->last_error();
                     ptx.bad.store(true);
                 }
                 ptx.send_ms += now_ms() - t0;
-                part_tx_bytes += (int64_t) (h.size() + (ptx.shm ? 0 : (size_t) j[3]));
+                part_tx_bytes += (int64_t) (h.size() + (ptx.shm ? 0 : wire));
             }
         }
         ptx.busy[sl].store(0, std::memory_order_release);
@@ -921,10 +967,12 @@ void part_tx_loop() {
 // run_dev_chunks on a front, after chunk k's layers here: its rows into slot k % 2 and on to the sender
 bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_t s, std::string& err) {
     const int sl = k % 2;
+    const double tw = part_trace() ? now_ms() : 0;
     while (ptx.busy[sl].load(std::memory_order_acquire) != 0) {
         if (ptx.bad.load()) break;
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+    if (part_trace()) ptx.slot_wait_ms += now_ms() - tw;
     if (ptx.bad.load()) {
         err = ptx.err;
         return false;
@@ -952,7 +1000,7 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
         ptx.hdr.push_back(std::move(h));
-        ptx.q.push_back({k, sl, (int64_t) ptx.hdr.size() - 1, (int64_t) raw});
+        ptx.q.push_back({sl, ptx.hdr.size() - 1, raw, hand ? (size_t) (T - r0) : 0});
     }
     ptx.cv.notify_one();
     (void) d;
@@ -967,6 +1015,8 @@ bool part_chunks_end(int took, bool ok_here, std::string& err) {
     ptx.cv.notify_one();
     if (ptx.th.joinable()) ptx.th.join();
     part_net_ms += ptx.send_ms;
+    if (chain.enabled() && part_trace())
+        std::fprintf(stderr, "ds4 chain: stage=%d op=tx_wait slot_wait_ms=%.3f\n", chain.stage, ptx.slot_wait_ms);
     if (ptx.bad.load()) {
         err = ptx.err;
         part_lost(err);
@@ -995,7 +1045,7 @@ bool part_chunks_end(int took, bool ok_here, std::string& err) {
 
 // ---- the part server
 // run_dev_chunks on a part: chunk k's frame (false: the front's run ended before it, or the link closed)
-bool part_chunk_in(int k, std::string& err) {
+bool part_chunk_in(const Run& run, int k, std::string& err) {
     std::unique_lock<std::mutex> lk(prx_mu);
     const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(part_timeout_ms * 6);
     const double tw = now_ms();
@@ -1015,14 +1065,20 @@ bool part_chunk_in(int k, std::string& err) {
     }
     std::unique_ptr<PartRows> f = std::move(prx_chunks.front());
     prx_chunks.pop_front();
+    prx_cv.notify_all();   // room for a chunk even when rejecting a bad frame
     if (f->k != k) {
         err = f->k == -2 ? "pool: the link closed" : "pool: chunk " + std::to_string(f->k) + " where " +
                                                          std::to_string(k) + " was due";
         return false;
     }
+    const int T = run.runs(k, part_lo) ? run.T[(size_t) k] : 0;
+    const int r0 = T ? std::max(0, std::min(run.r0(k, part_lo), T - 1)) : 0;
+    if (f->T != T || f->r0 != r0) {
+        err = "pool: chunk hand-off disagrees with the run";
+        return false;
+    }
     prx_recycle(prx_hold[k % 2]);
     prx_hold[k % 2] = std::move(f);
-    prx_cv.notify_all();   // (the reader: room for a chunk more)
     return true;
 }
 void part_reader_loop() {
@@ -1067,7 +1123,7 @@ void part_reader_loop() {
             prx_cv.notify_all();
             continue;
         }
-        std::lock_guard<std::mutex> lk(prx_mu);
+        std::unique_lock<std::mutex> lk(prx_mu);
         if (!ok) {
             auto f = std::make_unique<PartRows>();
             f->k = -2;
@@ -1079,12 +1135,15 @@ void part_reader_loop() {
         }
         if (op == part::kChunk) {
             auto f = std::make_unique<PartRows>();
-            f->buf = std::move(b);
-            part::Reader r(f->buf);
+            part::Reader r(b);
             f->k = r.get<int32_t>();
             if (f->k >= 0) {
                 if (chain.enabled() && !prx_run) continue;   // drain a cancelled run without retaining its payloads
-                if (!part_rows_parse(r, *f)) f->k = -3;
+                lk.unlock();   // unpack without blocking the GPU thread taking the preceding frame
+                if (!part_rows_parse(r, *f, true)) f->k = -3;
+                if (!f->expanded) f->buf = std::move(b);
+                lk.lock();
+                if (chain.enabled() && !prx_run) continue;
             } else {   // (the run's end: the front's tokens taken, its own run done)
                 f->T = r.get<int32_t>();
             }
@@ -1197,8 +1256,8 @@ std::string part_session() {
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
             const int mtp = r.get<int32_t>();
-            if (r.bad || version != chain.version() || !chain.matches(r, -1))
-                ok = false, err = "incompatible pool protocol, layer cuts or stage";
+            if (r.bad || version != chain.wire_version() || !chain.matches(r, -1))
+                ok = false, err = "incompatible pool protocol, prefill format, layer cuts or stage";
             else if (chain.enabled() && (mtp || (chain.relay() && !part_link()) ||
                                          g.n_mtp != (chain.draft_owner() ? 3 : 0)))
                 ok = false, err = "chain needs a connected downstream and negotiated MTP ownership";
@@ -1221,19 +1280,22 @@ std::string part_session() {
             }
             break;
         }
-        case part::kWin: {
+        case part::kWin:
+        case part::kPrefillWin: {
+            const bool prefill = op == part::kPrefillWin;
             const int64_t p0 = r.get<int64_t>();
             const int T = r.get<int32_t>(), lr = r.get<int32_t>(), sr = r.get<int32_t>();
             const uint8_t* tk = r.bytes((size_t) std::max(0, T) * 4);
             PartRows pr;
-            if (r.bad || tk == nullptr || T < 1 || T > kWin || !part_rows_parse(r, pr)) ok = false, err = "a bad window";
+            if (r.bad || tk == nullptr || T < 1 || T > kWin || (prefill && !chain.lossy()) ||
+                !part_rows_parse(r, pr, prefill) || pr.T != T || pr.r0 != 0) ok = false, err = "a bad window";
             else if (p0 != pos) ok = false, err = "a window at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
                 std::vector<int> t((size_t) T);
                 std::memcpy(t.data(), tk, (size_t) T * 4);
                 part_cur = &pr;
                 part_unpack_ids(p0, t);
-                ok = forward(t.data(), T, lr, err, sr);
+                ok = forward(t.data(), T, lr, err, sr, prefill);
                 part_image_tags.clear();
                 part_cur = nullptr;
                 pp_mark(1);
@@ -1372,6 +1434,8 @@ std::string part_session() {
                 prx_run = false;
                 prx_cv.notify_all();
             }
+            if (chain.enabled() && part_trace())
+                std::fprintf(stderr, "ds4 chain: stage=%d op=rx_wait chunk_wait_ms=%.3f\n", chain.stage, prx_wait_ms);
             if (part_trace())
                 std::fprintf(stderr, "ds4 pool: a run of %d tokens in %zu chunk(s): %.0f ms here, %.0f ms of it waiting for "
                              "the front's rows (%.0f ms copying them out of the shared memory)\n", n, fp.ends.size(),

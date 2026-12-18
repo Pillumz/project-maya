@@ -4058,6 +4058,11 @@ struct Model::Impl {
         if (!chain.configure(std::getenv("MAYA_DS4_CHAIN"), g.nl, part_lo, !o.remote_part.empty(), o.dspark,
                              o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err,
                              std::getenv("MAYA_DS4_CHAIN_DSPARK"))) return false;
+        if (!chain.configure_prefill(std::getenv("MAYA_DS4_CHAIN_PREFILL_H"), err)) return false;
+        if (chain.lossy() && (g.nl != 40 || g.hc != 4 || g.dim != 5120 || g.vocab != 129280)) {
+            err = "MAYA_DS4_CHAIN_PREFILL_H: expected 1214 geometry";
+            return false;
+        }
         if (!chain.set_image_token(std::getenv("MAYA_DS4_CHAIN_IMAGE_TOKEN"), g.vocab, err)) return false;
         if (chain.vision()) {
             if (part_srv) o.vision = false;   // consume row tags and activations, never load a second tower
@@ -4089,6 +4094,8 @@ struct Model::Impl {
         if (chain.enabled()) {
             if (chain.prefix)
                 std::fprintf(stderr, "ds4 chain: text shared prefix v%u, one RAM snapshot per stage\n", chain.version());
+            std::fprintf(stderr, "ds4 chain: stage=%d prefill_h=%s prefill_row_bytes=%zu wire=%u\n",
+                         chain.stage, chain.prefill_name(), part_prefill_row(), chain.wire_version());
             part_hi = chain.end(g.nl);
             front_only = part_hi < g.nl;   // neither front nor relay owns a fallback copy
             if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS"))
@@ -12204,6 +12211,7 @@ struct Model::Impl {
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        if (chain.lossy()) id << " prefill_h=" << chain.prefill_name();
         return id.str();
     }
 
@@ -22636,7 +22644,7 @@ struct Model::Impl {
             const bool part_in = part_srv && part_lo < g.nl && L[(size_t) part_lo].dev == di;
             if (part_in) {   // (a part server: chunk k's rows from the front - the sources' first, before any layer)
                 c.at.store("waiting for the front's rows", std::memory_order_relaxed);
-                if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
+                if (!part_chunk_in(run, k, err)) return err == kHalted ? halt_end(di, err) : false;
                 if (!part_src_h2d(*prx_hold[k % 2], di, s, err)) return false;
             }
             for (int il = 0; il < g.nl; ++il) {
@@ -23069,7 +23077,7 @@ struct Model::Impl {
         std::vector<float> acc, row;
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
-            if (!forward(tokens + a, T, every ? T : (a + T == n ? logits_rows : 0), err)) return false;
+            if (!forward(tokens + a, T, every ? T : (a + T == n ? logits_rows : 0), err, -1, true)) return false;
             if (every) {
                 if (!logits(row)) {
                     err = "feed_windows: the window's logits could not be read";
@@ -24929,7 +24937,7 @@ struct Model::Impl {
         return true;
     }
 
-    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1, bool prefill = false) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -25005,7 +25013,7 @@ struct Model::Impl {
         st.layer_ms += now_ms() - tl;
         const int64_t tx_start = part_tx_bytes;
         const double tx_ms = part_net_ms;
-        if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
+        if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err, prefill)) {
             part_failed = true;
             return false;
         }
