@@ -1560,6 +1560,7 @@ log says `ds4: CPU lane iq2_xs rows: AVX-512` when they apply.
 | --- | --- | --- |
 | `DS4_IQ512` | by CPU (above) | `1`: these rows for every call of the three types wherever the CPU runs them (tests: `ds4_iq512_rows_test` checks them against ggml-cpu); `0`: never |
 | `DS4_FAST_IQ1S`, `DS4_FAST_IQ1M`, `DS4_FAST_IQ2XXS` | on (when CPU supports it and bit-exact check passes; `IQ2_XXS` also DRAM-stream timed against `iq2v`/`native`) | `0`: disable the AVX-512 VNNI fused gate/up and down CPU-lane rows (`src/kernels/cpu/iq1v_rows.cpp`, bit-identical to ggml-cpu's dot) for that quant type; `1`: enable without timing |
+| `MAYA_DS4_IQ2XXS_LUT` | off | `1`: try packed-grid VBMI/BITALG/VNNI CPU rows for IQ2_XXS experts of shape 5120×2304 picked **once** (even inside a larger verification window); down bands shorter than 64 rows and multi-pick experts keep their existing paths. No weight repack. Requires x86-64 GCC/Clang, the matching ISA and a bit-exact ggml self-check. Respects `DS4_FAST_IQ2XXS=0`, `DS4_IQ_OWN=0` and `DS4_IQ_AVX2=1`. Run `MAYA_DS4_IQ2XXS_LUT=1 ./ds4_iq_host_test` and check for `IQ2_XXS LUT exact nt=1` before comparing speeds; unset to roll back. |
 
 ## DeepSeek: a GEMV call's int8 inputs rounded in one launch
 

@@ -260,7 +260,7 @@ int check_lane(int tg, int td, int E, int FF, int nt, int r0g, int r1g, int r0d,
     return bad;
 }
 
-void test_iq4nl_lane(std::mt19937& rng) {
+void test_cpu_lane(std::mt19937& rng) {
     const int act = gg::iq_cpu_act_type(GGML_TYPE_IQ4_NL);
     if (act != GGML_TYPE_Q8_0) {
         std::printf("FAIL: IQ4_NL's CPU-lane activation type %d (ggml's vec_dot_type is Q8_0)\n", act);
@@ -277,6 +277,9 @@ void test_iq4nl_lane(std::mt19937& rng) {
         {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, 5120, 1152, {1, 3}},   // (a member of two's share of n_ff)
         {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_XXS, 1024, 512, {1, 4}},
         {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 1024, 512, {1, 4}},
+        // 1214 CPU verify: routed NT can be below window width. Run also with MAYA_DS4_IQ2XXS_LUT=1.
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, 5120, 2304, {1, 2, 3, 4, 5, 6, 7}},
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, 5120, 2304, {1, 2}},
     };
     for (const Case& c : cases) {
         int bad = 0, n = 0;
@@ -284,6 +287,12 @@ void test_iq4nl_lane(std::mt19937& rng) {
             bad += check_lane(c.tg, c.td, c.E, c.FF, nt, 0, c.FF, 0, c.E, nt % 2 ? 10.0f : 0.0f, rng);   // whole matrices
             bad += check_lane(c.tg, c.td, c.E, c.FF, nt, 37, 37 + 64, 5, 5 + 129, 0.0f, rng);           // ranges mid-way
             n += 2;
+            if (nt == 1 && c.td == GGML_TYPE_IQ2_XXS) {   // exact threshold for short down bands
+                for (int rows : {63, 64}) {
+                    bad += check_lane(c.tg, c.td, c.E, c.FF, nt, 13, 13 + 16, 23, 23 + rows, 10.f, rng);
+                    ++n;
+                }
+            }
         }
         if (bad) ++g_fail;
         char what[96];
@@ -300,7 +309,7 @@ int main() {
     std::mt19937 rng(20261028u);
     test_iq1m(rng);
     test_iq1s(rng);
-    test_iq4nl_lane(rng);
+    test_cpu_lane(rng);
     std::printf("ds4_iq_host_test: %s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
     return g_fail ? 1 : 0;
 }

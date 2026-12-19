@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_chain_prefix.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -254,7 +255,7 @@ public:
     /// A verify window's tokens at most (y and the drafts after it); verify() takes drafts from any source - those not
     /// the drafter's own draws as a point each (q 1)
     int verify_max() const;
-    /// The DSpark drafter's blocks (the pack's mtp.* tensors) are loaded: false for a pack without them or --dspark none
+    /// DSpark blocks loaded locally or on the negotiated v6 chain tail; false with --dspark none.
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax
     bool drafts_sampled() const;
@@ -433,8 +434,15 @@ public:
     /// MAYA_MIXED_FRONT: this engine holds only the trunk's first layers, a second engine the rest (two GPUs of one
     /// PC): no pictures, log-probabilities or --parallel through it.
     bool pool_front() const;
+    /// GENI is only safe through a pool if all stages negotiated image routing.
+    bool chain_vision() const;
     /// The front's link failed (MAYA_MIXED_FRONT): the engine ends after the request (broken() is true).
     bool pool_lost() const;
+    /// Opt-in text chain only. Unlike a normal slot this operation requires agreement from all three stages.
+    bool chain_prefix_enabled() const;
+    ChainPrefix::Use chain_prefix_plan(const std::vector<int>& prompt, int64_t shared, bool cold) const;
+    bool chain_prefix_exchange(ChainPrefix::Use use, const std::vector<int>& prompt, int64_t shared,
+                               std::string& err);
     /// --mixed-plan: how many of the trunk's first layers (weights and every expert) fit the free VRAM of the first
     /// visible GPU, beside the model's shared weights, reserve_mib and margin_gb (a long prompt's room); 0: none. msg
     /// says the numbers it went by.
