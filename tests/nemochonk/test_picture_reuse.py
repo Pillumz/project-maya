@@ -144,7 +144,8 @@ def main() -> int:
                     "--drafting", "off", "--spec-min-p", "0", "--prefill-chunk", str(args.prefill_chunk)]
 
         def engine(*, use_multi: bool = multi, keep_file: pathlib.Path | None = None,
-                   prompt_cache: int | None = None, prefill_chunk: int | None = None) -> Engine:
+                   prompt_cache: int | None = None, prefill_chunk: int | None = None,
+                   ram_only: bool = False) -> Engine:
             cmd = base_cmd.copy()
             if prefill_chunk is not None:
                 cmd[cmd.index("--prefill-chunk") + 1] = str(prefill_chunk)
@@ -153,6 +154,7 @@ def main() -> int:
             if prompt_cache is not None:
                 cmd += ["--prompt-cache", str(prompt_cache)]
             env = os.environ.copy()
+            env["MAYA_NC_SLOT_RAM_ONLY"] = "1" if ram_only else "0"
             env["MAYA_Q4_SLOT_KEEP"] = "1" if keep_file is not None else "0"
             if keep_file is not None:
                 env["MAYA_Q4_SLOT_FILE"] = str(keep_file)
@@ -324,6 +326,14 @@ def main() -> int:
             reused, kept_c_tokens = eng.request(kept_c_line)
             assert reused == 0, (reused, kept_at, len(h_a) - 1)
         assert keep_file.exists(), keep_file
+
+        private = d / "ram-only.ncslots"
+        with engine(keep_file=private, prompt_cache=0, ram_only=True) as eng:
+            _, generated = eng.request(geni_line(red_path, kept_a))
+            eng.request(geni_line(blue_path, kept_b))
+            reused, _ = eng.request(geni_line(red_path, kept_a + generated + text(3, 30)))
+            assert reused >= len(kept_a), reused
+        assert not private.exists(), private
 
         # All records loaded from Q4CV have unknown picture metadata and are skipped. This is a
         # cold read, so its tokens must match the preceding cold-equivalent request bit for bit.

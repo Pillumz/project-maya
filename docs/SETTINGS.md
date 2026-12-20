@@ -3421,6 +3421,7 @@ version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, a
 `--kv-streaming on`, and multi-GPU TP/pipeline layouts.
 
 - `MAYA_NC_SLOT_KEEP` (default `0`): `1` enables RAM parking on conversation switches and `.ncslots` disk persistence across restarts.
+- `MAYA_NC_SLOT_RAM_ONLY` (default `0`): with parking enabled, set to `1` to skip reading and writing `.ncslots` even when `MAYA_NC_SLOT_FILE` is set. Parked sessions expire when the engine exits. The current file format lacks picture keys and the picture cache patch skips reuse of file-loaded states.
 - `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
 - `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
 - `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).

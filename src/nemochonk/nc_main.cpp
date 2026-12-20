@@ -1086,7 +1086,9 @@ int run(int argc, char ** argv) {
     const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
+    // The current disk format lacks the picture keys required for safe reuse.
+    const bool ram_only = env_i64("MAYA_NC_SLOT_RAM_ONLY", 0, 1, 0) == 1;
+    const std::string keep_file = ram_only ? "" : (file_env ? std::string(file_env) : a.model + ".ncslots");
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1150,7 +1152,7 @@ int run(int argc, char ** argv) {
     if (keep_on) {
         say(strf("maya-nemochonk: env MAYA_NC_SLOT_KEEP=1 MAYA_NC_SLOT_CAP=%d MAYA_NC_SLOT_MIN=%lld "
                  "MAYA_NC_SLOT_MIB=%lld MAYA_NC_SLOT_FILE=%s MAYA_NC_SLOT_FILE_MIB=%lld (state_io=%d)",
-                 keep_cap, (long long) keep_min, (long long) keep_mib, keep_file.c_str(),
+                 keep_cap, (long long) keep_min, (long long) keep_mib, ram_only ? "(RAM-only)" : keep_file.c_str(),
                  (long long) file_mib, be->state_io() ? 1 : 0));
     }
     try {
