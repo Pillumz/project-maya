@@ -3402,9 +3402,9 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 
 | Setting | Default | Effect |
 |---|---|---|
-| `MAYA_NC_IQ_CPU_TIER=avxvnni-hybrid` | `auto` (one choice for the whole process) | On Linux x86-64 with the AVX-VNNI tier, benchmark gather and blend separately on one allowed CPU from each of the kernel's `cpu_core` and `cpu_atom` lists. Only IQ3_S × Q8_K rows use the per-class result. |
+| `MAYA_NC_IQ_CPU_TIER=avxvnni-hybrid` | `auto` (one choice for the whole process) | On Linux x86-64 with the AVX-VNNI tier, benchmark gather and blend separately on allowed CPUs from each of the kernel's `cpu_core` and `cpu_atom` lists. Only IQ3_S × Q8_K rows use the per-class result. |
 
-The startup probe runs on a short-lived thread. Both classes must be visible to the initializing thread and prefer different kernels by more than 5% in both measurement orders. Otherwise the normal auto choice stands. The engine reports the selected mapping in the CPU tier name. Compare with `avxvnni-gather` and `avxvnni-blend` under the same affinity. Restart after changing CPU masks or topology.
+The startup probe runs on a short-lived thread. Both classes must be visible to the initializing thread and prefer different kernels. Each class needs two agreeing probes out of up to three, spread across the allowed CPU IDs. Each probe requires a win by more than 5% in both measurement orders. Otherwise the normal auto choice stands. The engine reports the selected mapping in the CPU tier name. Compare with `avxvnni-gather` and `avxvnni-blend` under the same affinity. Restart after changing CPU masks or topology.
 
 ## NemoChonk Nano: the CPU lane's flow pipeline
 

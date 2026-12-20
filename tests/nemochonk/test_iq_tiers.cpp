@@ -11,12 +11,20 @@ static bool test_cpu_classes() {
     CPU_ZERO(&allowed);
     for (int cpu : {1, 4, 9, 17}) { CPU_SET(cpu, &allowed); }
     nc::iq_hybrid::Classes c;
-    if (!c.init("0,4-6,8-9", "1-3,17", allowed) || c.p_cpu != 4 || c.e_cpu != 1 ||
+    if (!c.init("0,4-6,8-9", "1-3,17", allowed) ||
         CPU_COUNT(&c.p) != 2 || CPU_COUNT(&c.e) != 2 || !CPU_ISSET(9, &c.p) || !CPU_ISSET(17, &c.e)) {
         return false;
     }
     const auto gather = +[]() { return 1; };
     const auto blend = +[]() { return 0; };
+    int calls = 0;
+    auto noisy = [&](int cpu) -> int (*)() {
+        ++calls;
+        return cpu == 9 ? gather : (cpu == 1 ? nullptr : blend);
+    };
+    if (nc::iq_hybrid::choose(allowed, noisy) != nullptr || calls != 3) { return false; }
+    calls = 0;
+    if (nc::iq_hybrid::choose(c.p, noisy) != gather || calls != 3) { return false; }
     for (const auto fallback : {gather, blend}) {
         const nc::iq_hybrid::Dispatch<int (*)()> dispatch(c, gather, blend, fallback);
         if (dispatch.select(true, 4) != gather || dispatch.select(true, 9) != gather ||

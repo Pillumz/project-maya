@@ -10,10 +10,9 @@ namespace nc::iq_hybrid {
 
 // sysfs CPU lists use logical IDs, including SMT siblings and holes. Keep
 // only the CPUs the initializing thread may use; reject truncated masks.
-inline int parse_class(const std::string & list, const cpu_set_t & allowed, cpu_set_t & mask) {
+inline bool parse_class(const std::string & list, const cpu_set_t & allowed, cpu_set_t & mask) {
     CPU_ZERO(&mask);
     const char * p = list.data(), * end = p + list.size();
-    int first = -1;
     auto number = [&](unsigned & n) {
         const auto r = std::from_chars(p, end, n);
         p = r.ptr;
@@ -21,34 +20,53 @@ inline int parse_class(const std::string & list, const cpu_set_t & allowed, cpu_
     };
     for (;;) {
         unsigned lo, hi;
-        if (!number(lo)) { return -1; }
+        if (!number(lo)) { return false; }
         hi = lo;
         if (p != end && *p == '-') {
             ++p;
-            if (!number(hi) || hi < lo) { return -1; }
+            if (!number(hi) || hi < lo) { return false; }
         }
         for (unsigned cpu = lo; cpu <= hi; ++cpu) {
             if (!CPU_ISSET(cpu, &allowed)) { continue; }
-            if (first < 0) { first = (int) cpu; }
             CPU_SET(cpu, &mask);
         }
-        if (p == end) { return first; }
-        if (*p++ != ',') { return -1; }
+        if (p == end) { return CPU_COUNT(&mask) != 0; }
+        if (*p++ != ',') { return false; }
     }
 }
 
 struct Classes {
     cpu_set_t p{}, e{};
-    int p_cpu = -1, e_cpu = -1;
 
     bool init(const std::string & core, const std::string & atom, const cpu_set_t & allowed) {
-        p_cpu = parse_class(core, allowed, p);
-        e_cpu = parse_class(atom, allowed, e);
+        if (!parse_class(core, allowed, p) || !parse_class(atom, allowed, e)) { return false; }
         cpu_set_t overlap;
         CPU_AND(&overlap, &p, &e);
-        return p_cpu >= 0 && e_cpu >= 0 && !CPU_COUNT(&overlap);
+        return !CPU_COUNT(&overlap);
     }
 };
+
+// Spread probes over each allowed class. A busy CPU or a frequency ramp
+// can spoil one measurement. Require two matching, decisive results.
+template <typename Probe>
+inline auto choose(const cpu_set_t & mask, const Probe & probe) -> decltype(probe(0)) {
+    const int count = CPU_COUNT(&mask);
+    using Fn = decltype(probe(0));
+    Fn votes[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        int index = count * (2 * i + 1) / 6;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &mask) && index-- == 0) {
+                votes[i] = probe(cpu);
+                break;
+            }
+        }
+        for (int j = 0; j < i; ++j) {
+            if (votes[i] && votes[i] == votes[j]) { return votes[i]; }
+        }
+    }
+    return nullptr;
+}
 
 // Only one class needs a different kernel from the process-wide default.
 template <typename Fn>

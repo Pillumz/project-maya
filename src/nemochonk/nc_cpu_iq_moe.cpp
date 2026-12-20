@@ -2257,8 +2257,8 @@ IqCpuOps hybrid_vnni_ops(const IqCpuOps & gather, const IqCpuOps & blend, const 
         !std::getline(std::ifstream("/sys/devices/cpu_atom/cpus"), e) ||
         !cores.init(p, e, allowed)) { return fallback; }
 
-    // Keep the caller's affinity intact even on failure. Probe one allowed
-    // sibling of each class, reversing the order to check for timing noise.
+    // Keep the caller's affinity intact even on failure. Reverse the
+    // measurement order on each sampled CPU to check for timing noise.
     auto probe = [&](int cpu) -> RowsFn {
         cpu_set_t pin;
         CPU_ZERO(&pin);
@@ -2275,8 +2275,8 @@ IqCpuOps hybrid_vnni_ops(const IqCpuOps & gather, const IqCpuOps & blend, const 
     RowsFn p_rows = nullptr, e_rows = nullptr;
     try {
         std::thread worker([&] {
-            p_rows = probe(cores.p_cpu);
-            e_rows = probe(cores.e_cpu);
+            p_rows = iq_hybrid::choose(cores.p, probe);
+            e_rows = iq_hybrid::choose(cores.e, probe);
         });
         worker.join();
     } catch (const std::system_error &) { return fallback; }
