@@ -25,13 +25,71 @@ Add `--threads on --parallel 1 --dspark none --vision off --mmap-experts off --s
 | 2. Relay | 15–29 | `--part-from 15 --part-serve 8092 --remote-part 127.0.0.1:18093` |
 | 3. Front | 0–14, both Engram layers | `--remote-part 127.0.0.1:18092` plus the normal input or server options |
 
+For supervised concurrent weight loads, prepare and verify the private forwards first. On the front and relay only, set `MAYA_DS4_CHAIN_READY` to the absolute path of a **local**, initially absent regular file inside a new private per-run directory. The controller creates the relay's file after the tail passes admission and is listening, then the front's file after the relay passes those checks. Each engine waits up to 420 seconds after load, before its single downstream hello. This does not retry protocol errors. Abort the whole run on any failure or controller loss. Publish readiness only after all three stages pass their checks and a control request succeeds. Leave unset for sequential startup.
+
 The relay owns independent upstream and downstream links. A failed downstream link requires restarting the affected chain and replaying the input. A partial stage cannot take over missing layers. TCP is required even for the loopback test. Chain mode disables CUDA graph replay.
 
 Strict residency rejects partial CPU copies, missing CUDA registrations, helper-owned experts and incompatible storage or migration options. It disables lending VRAM experts to prompt scratch. Check the per-process counts and the CUDA-pinned bytes after load. Apply `MemorySwapMax=0` to each inference unit. This setting alone cannot verify physical residency. The default planner uses the routing profile and the available memory at startup. Separately trace model reads by file and offset after warm-up; only the two Engram tables on the front should need SSD reads.
 
+## Opt-in 1214 prefill transport
+
+Set `MAYA_DS4_CHAIN_PREFILL_H` identically on **all three** stages. Unset or `fp32` preserves the original protocol. `bf16` rounds only prefill `h` (nearest, ties to even) and transmits BF16; `round` does the same rounding but transmits FP32 for a quality control. Both experiments require positive acknowledgement on each link. Restart the entire chain without saved state for each mode, including rollback to FP32. Never mix sessions or reuse a prefix across modes.
+
+Both chunk and prompt-window paths (even a one-token feed) opt in. Decode steps, verify and rollback stay unchanged. On the 1214 test geometry the hand-off shrinks from 92,192 to 51,232 bytes per transmitted row, excluding KV and headers. CPU conversion runs after D2H on the sender and before H2D on the receiver. Budget for one transient compressed frame in addition to the original receive buffers. With `MAYA_MIXED_TRACE=1` inspect `pack_ms`, `unpack_ms`, `nonfinite`, `slot_wait_ms`, `chunk_wait_ms` and each hop's `tx_bytes`. Timings overlap; measure end-to-end latency and quality separately.
+
+## Opt-in 1214 pictures
+
+Keep the default text launch unless testing the entire chain. For 1214, use
+`MAYA_DS4_CHAIN_IMAGE_TOKEN=129264` on **all three** stages and a matching vision pack
+and `--vision on` on the front only. Build its separate index with the 1214
+`vision/vision.{bin,json}` pinned in `tools/ds4/download_1214.json`, keeping the text
+shards and tokenizer identical. Keep `--vision off` on the relay and tail.
+All stages must have their layers' `ffn.gate.bias_vl`. Verify the front actually reports
+`INFO vision=ds4`; a tower load failure can leave it text-only. Budget about 926 MiB
+additional pinned host memory plus image buffers on the front and check the logged
+vision room and lender (prompt scratch when large enough) against the GPU budget.
+
+v4 (no lookup) and v5 (suffix lookup) negotiate the token ID on both links. The front
+encodes the GENI RGB file locally. The normal activation and KV frames carry its result.
+Within chunk/window headers only, the bitwise complement of the image token marks a real
+span row. The receiving stage restores the ID **before** forwarding it, skips Engram on
+that row and selects the vision routing bias. The relay re-tags the same positions. A
+literal ID in text or a suffix draft is not a picture. Tags last one forward call; the
+compressed IDs retain the Engram boundary. No other framing changes. The legacy mixed
+pool still rejects GENI; text chains keep v2/v3.
+
 ## Prompt lookup
 
-Use `--suffix-draft 0` on all three stages for the v2 baseline. For speculative prompt lookup use the same positive value (e.g. 3) on all stages. This selects v3, which reserves rollback buffers and rejects peers without verification support. The front proposes continuations from matching suffixes already in the conversation. Each stage runs its own layers over the proposed window. The tail verifies and returns the accepted prefix length and next token; the relay and front roll back rejected positions. Collect the `prompt lookup:` diagnostics and time complete tasks. DSpark proposals remain disabled.
+Use `--suffix-draft 0` on all three stages for the v2 baseline. For speculative prompt lookup use the same positive value (e.g. 3) on all stages. This selects v3, which reserves rollback buffers and rejects peers without verification support. The front proposes continuations from matching suffixes already in the conversation. Each stage runs its own layers over the proposed window. The tail verifies and returns the accepted prefix length and next token; the relay and front roll back rejected positions. Collect the `prompt lookup:` diagnostics and time complete tasks. DSpark proposals remain disabled unless all stages explicitly opt in below.
+
+## Tail-local DSpark (experimental, text only)
+
+Use the same version on **all three** stages. This opt-in is for a 1214 Flash GGUF, one explicit GPU on each host (`--gpus 0 --tp 1 --threads on --parallel 1 --vision off`), strict residency or its guarded adaptive SSD variant. The trunk packs on front and relay must have DSpark geometry but **no** MTP tensors. On the tail only, build a fresh index with the same trunk and tokenizer and `tools/ds4/pack_gguf.py --drafter /path/to/dspark-xs2.json`; check the verified drafter file and manifest against their published digests. The final three layers (37–39) must all run on the tail. Keep a separate index without the drafter for rollback.
+
+* Set `MAYA_DS4_CHAIN_DSPARK=1` and `--dspark on` on every stage. Start with `--suffix-draft 0` on all three; for a combined run use the same positive suffix minimum everywhere. Do not enable sampled proposals (`DS4_DSPARK_SAMPLE`), approximate verification (`DS4_FLY_WINDOW`), or placement replay on the tail.
+* Set `DS4_PIN_Q8_EMBED=1` on the tail as well as the front. Budget the second pinned table (703,283,200 bytes for 129280 × 5120 Q8_0), the XS2 file (4,251,725,568 bytes before in-memory layout changes), taps, scratch and expert displacement. The loader checks 128 distinct GPU slots per MTP block, no spare or CPU/SSD fallback; trunk masks remain 384 entries each. Confirm three `ds4 chain: MTP block` lines in the tail's verbose log. A cut of 15,25 places both Engram layers on the front (no relay Engram server or remote port) and removes one trunk layer from the tail compared with 14,24. Recompute every mask and recheck group peaks; file sizes alone do not guarantee fit.
+* Protocol v6 checks the suffix mode and rejects v2/v3 peers. The tail produces up to five argmax proposals with confidences. A draft does not commit trunk state. The front chooses the verification window; every stage forwards the seed and proposed continuation through its own layers, and only the tail applies the target sampler. All stages retain the seed plus the accepted prefix, not the next token. Each upstream checks the committed position; the tail seeds MTP rings from retained rows only. It can piggyback the next block on the reply; the relay never generates proposals. A failed stage, malformed reply or inconsistent position requires chain restart, not local decoding.
+* Compare the same split with no drafter and with suffix alone first. Measure emitted tokens, complete decode time, disk reads and prefill, not just acceptance. The front's `DS4_ROUND_LOG` records proposed/verified/kept counts by source. A piggybacked draft's wall time is part of the previous reply, not an independent GPU timing. The synthetic test covers protocol state, not CUDA equivalence. Check greedy IDs, cancellation and the next turn on hardware before deployment. To disable, unset the opt-in, restore `--dspark none` and the original packs, masks, cuts and Engram configuration on all stages; discard incompatible checkpoints.
+
+## Shared system/tools prefix (text-only pilot)
+
+Set `MAYA_DS4_CHAIN_PREFIX=1` on **all three** single-GPU stages, with `--vision off --parallel 1 --dspark none` and no ablation. Use `--suffix-draft 0` (v7) or the same positive value such as `--suffix-draft 5` (v8) everywhere. Mixed protocols fail at hello. Start all stages afresh after a disconnect. Unset the flag and restart all stages to return to v2/v3.
+
+The trusted server must send the token position `shared=N` just before the first user turn (system/tools only). Enable its `MAYA_DS4_RESTORE_POINTS=1` and set `MAYA_DS4_RESTORE_TAIL=0`; omit `shared` when that boundary is not known. Do not pass client-supplied offsets. The engine ignores extra marks and tail cuts in this mode and disables ordinary prefix and disk slots. It keeps normal live conversation checkpoints. The first eligible text read **from zero** stops at that boundary (1024 ≤ N ≤ 262144, N shorter than the prompt). Each stage saves its own rings, compressor state, local/forwarded source rows and token history in RAM only. Reserve 384 MiB per stage: a 368 MiB serialized state cap plus IDs and temporary buffers. If any stage exceeds the cap, none saves. The snapshot survives conversation resets; other starts do not replace it.
+
+For a hit, the supplied length and every prefix ID must match on every stage. A longer live match wins. The front waits for both downstream acknowledgements before proceeding; a mismatch within the chain, broken link or failed copy aborts the chain, never a local fallback. Verify A→unrelated B→A with a changed user turn and a one-token negative control inside the prefix. Compare the per-stage `prefix=keep` / `prefix=take` counts and sizes, the front's PP/DONE reuse count and generated token IDs. For a zero-reuse control, the engine's native `GEN ... cold=1` bypasses lookup and capture without evicting the snapshot; HTTP clients need a trusted server mapping or a fresh baseline. Keep acquisition, restore and cold timings separate.
+
+## Combined DSpark + shared prefix (text-only v9 pilot)
+
+Use the v6 pack, residency and draft guards above (three MTP blocks on the tail only), plus the trusted v7/v8 `shared=N` boundary and 384 MiB per-stage RAM allowance. Set **all three** on every stage:
+
+```sh
+export MAYA_DS4_CHAIN_DSPARK=1 MAYA_DS4_CHAIN_PREFIX=1 MAYA_DS4_CHAIN_DSPARK_PREFIX=1
+```
+
+Pass `--dspark on --suffix-draft 0 --vision off --parallel 1` everywhere. Leave `MAYA_DS4_CHAIN_IMAGE_TOKEN` unset; no ablation. The extra opt-in is mandatory. Both links negotiate v9, never v6 or v7/v8. Use chunks of at least 256 rows or turn chunks off. V9 disables prompt skipping, ensures the final chunk supplies the complete 128-row window (or the entire shorter input), and runs the prompt's final token separately so the preceding checkpoint includes the correct MTP rings.
+
+A prefix transaction includes the tail's three committed rings, not precomputed proposals. It clears pending drafts and their arguments on every stage. Verify a cold control, A→B→A with a changed user turn, ordinary multi-turn checkpoint reuse, partial and full acceptance, and a downstream failure. Compare target output and per-stage prefix counts before interpreting speed. For rollback to v6 remove both prefix flags on all three stages and restart. For v7/v8 remove both DSpark flags, restore non-drafter packs, set `--dspark none` and restart.
 
 ## Adaptive residency (experimental)
 

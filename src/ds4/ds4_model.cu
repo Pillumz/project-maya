@@ -1475,7 +1475,7 @@ struct Model::Impl {
     // round the scores differently)
     float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
     // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
-    bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
+    bool spec_bufs() const { return g.n_mtp > 0 || o.lookup || chain.dspark; }
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
                                       // read it: Dev::ev_seed; the next window's taps wait for every one, wait_seed)
     float* d_confv = nullptr;         // on the head device
@@ -2701,6 +2701,12 @@ struct Model::Impl {
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                    if (chain.enabled() && part_trace())
+                        std::fprintf(stderr, "ds4 chain: stage=%d op=events pos=%lld tokens=%d attention_ms=%.3f "
+                                     "route_ms=%.3f experts_ms=%.3f response_wait_ms=%.3f reduce_ms=%.3f gap_ms=%.3f\n",
+                                     chain.stage, (long long) pos, prof_T,
+                                     sample_ms[1] + sample_ms[8] + sample_ms[9] + sample_ms[10], sample_ms[2],
+                                     sample_ms[3], sample_ms[4], sample_ms[5], sample_ms[0]);
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
                 }
@@ -4050,9 +4056,46 @@ struct Model::Impl {
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
         if (!chain.configure(std::getenv("MAYA_DS4_CHAIN"), g.nl, part_lo, !o.remote_part.empty(), o.dspark,
-                             o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err)) return false;
+                             o.seqs, std::getenv("MAYA_MIXED_FRONT") != nullptr, err,
+                             std::getenv("MAYA_DS4_CHAIN_DSPARK"))) return false;
+        if (!chain.configure_prefill(std::getenv("MAYA_DS4_CHAIN_PREFILL_H"), err)) return false;
+        if (chain.lossy() && (g.nl != 40 || g.hc != 4 || g.dim != 5120 || g.vocab != 129280)) {
+            err = "MAYA_DS4_CHAIN_PREFILL_H: expected 1214 geometry";
+            return false;
+        }
+        if (!chain.set_image_token(std::getenv("MAYA_DS4_CHAIN_IMAGE_TOKEN"), g.vocab, err)) return false;
+        if (chain.vision()) {
+            if (part_srv) o.vision = false;   // consume row tags and activations, never load a second tower
+            else if (o.vision && pk.num("image_token_id", -1) != chain.image_token) {
+                err = "MAYA_DS4_CHAIN_IMAGE_TOKEN disagrees with the vision pack";
+                return false;
+            }
+            for (int i = part_lo; i < chain.end(g.nl); ++i)
+                if (!pk.get("layers." + std::to_string(i) + ".ffn.gate.bias_vl")) {
+                    err = "chain vision needs image routing biases for every layer";
+                    return false;
+                }
+        }
+        if (chain.enabled()) chain.lookup = o.lookup;
+        if (!chain.configure_prefix(std::getenv("MAYA_DS4_CHAIN_PREFIX"), o.vision || o.vision_only,
+                                    !o.ablate.empty(), err, std::getenv("MAYA_DS4_CHAIN_DSPARK_PREFIX"))) return false;
+        if (chain.dspark) {
+            if (!pk.gguf || !chain.draft_geometry(g) || o.vision || o.vision_only || o.tp != 1 ||
+                o.gpus.size() != 1 || !strict_resident() || sample_drafts || fly_cfg().window > 0 ||
+                (chain.draft_owner() && tri_of(ds4_env("DS4_PIN_Q8_EMBED")) != 1)) {
+                err = "chain DSpark: expected strict single-GPU 1214 GGUF text stages, exact verification, "
+                      "argmax proposals, MTP blocks and DS4_PIN_Q8_EMBED=1 on the tail only for drafting";
+                return false;
+            }
+            o.dspark = chain.draft_owner();   // local loader only; draft_block() also exposes the remote drafter
+            std::fprintf(stderr, "ds4 chain: DSpark v%u stage=%d blocks=%d verify=exact\n",
+                         chain.version(), chain.stage, g.n_mtp);
+        }
         if (chain.enabled()) {
-            chain.lookup = o.lookup;
+            if (chain.prefix)
+                std::fprintf(stderr, "ds4 chain: text shared prefix v%u, one RAM snapshot per stage\n", chain.version());
+            std::fprintf(stderr, "ds4 chain: stage=%d prefill_h=%s prefill_row_bytes=%zu wire=%u\n",
+                         chain.stage, chain.prefill_name(), part_prefill_row(), chain.wire_version());
             part_hi = chain.end(g.nl);
             front_only = part_hi < g.nl;   // neither front nor relay owns a fallback copy
             if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS"))
@@ -4099,6 +4142,10 @@ struct Model::Impl {
             return false;
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
+        if (chain.prefix && ids.size() != 1) {
+            err = "MAYA_DS4_CHAIN_PREFIX requires one GPU per stage";
+            return false;
+        }
         devs.resize(ids.size());
         if (prof_on) {
             prof_pool.resize((size_t) ndev);
@@ -5292,8 +5339,8 @@ struct Model::Impl {
             mk_split = true;
         }
 
-        // Only stage one embeds tokens. Other stages receive rows; the chain disables DSpark and multi-sequence runs.
-        if (!chain.enabled() || !part_srv) {
+        // The trunk embeds on stage one; a tail-local drafter embeds its own seed and noise tokens.
+        if (!chain.enabled() || !part_srv || chain.draft_owner()) {
             const Tensor* t = pk.get("embed.weight");
             const size_t nv = (size_t) g.vocab * g.dim;
             const bool f16 = t != nullptr && t->dtype == "F16" && t->bytes == nv * 2;
@@ -5898,6 +5945,10 @@ struct Model::Impl {
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
+        if (!chain.draft_prefix_layout(g, L, chunk, tap_cap)) {
+            err = "chain v9 needs 128-row windows, chunks off or >=256 and all three MTP rings on the tail";
+            return false;
+        }
         reset();
         blas_warm_start();
         p2p_place();
@@ -5916,6 +5967,7 @@ struct Model::Impl {
             if (!chain.enabled())
                 if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
             std::string e;
+            if (chain.enabled() && !chain.await_downstream(std::getenv("MAYA_DS4_CHAIN_READY"), err)) return false;
             bool linked = part_connect(e);
             if (!linked && front_only && !chain.enabled()) {
                 // (MAYA_MIXED_FRONT: both engines start together - the part may still be loading its layers; waited
@@ -7811,7 +7863,7 @@ struct Model::Impl {
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
                       gate(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
-                      (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
+                      (l.mtp || (img_tok < 0 && !chain.vision()) || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
                       mat(d, P + "ffn.shared_experts.w1", l.s1, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn) &&
                       mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.ffn) &&
@@ -9785,6 +9837,9 @@ struct Model::Impl {
     std::vector<std::string> cold_mask;
     ColdBudget cold_budget;
     std::atomic<uint64_t> cold_cpu{0}, cold_flow{0}, cold_cpu_bytes{0}, cold_flow_bytes{0};
+    // Chain trace only. The single CPU lane runs concurrently with the GPU.
+    // Record service time before publishing each result; never fence for a trace.
+    std::atomic<uint64_t> chain_lane_ns{0}, chain_l14_ns{0}, chain_lane_entries{0};
     bool cold_id(int il, int e) const {
         return (size_t) il < cold_mask.size() && (size_t) e < cold_mask[il].size() && cold_mask[il][e] == 'S';
     }
@@ -9884,6 +9939,14 @@ struct Model::Impl {
         }
         for (const Layer& l : L) {
             if (away(l.il)) continue;   // (the pool: the other side's layers - never copied here)
+            if (l.mtp && chain.draft_owner()) {
+                if (l.nm != 1 || l.rc_n || !chain.draft_slots(l.n_exp, l.n_slots, l.spare_vram, l.slot)) {
+                    err = "chain DSpark: every MTP expert must be resident in a distinct GPU slot";
+                    return false;
+                }
+                if (o.verbose) std::fprintf(stderr, "ds4 chain: MTP block %d all %d experts in VRAM\n", l.il - g.nl, l.n_exp);
+                continue;
+            }
             if (resident_adapt) {
                 if (l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4 || l.rc_n || l.mtp ||
                     (int) l.ram.size() != l.n_exp || (int) l.slot.size() != l.n_exp || l.vram_tab == nullptr) {
@@ -9966,7 +10029,7 @@ struct Model::Impl {
         }
         if (chain.enabled()) {
             for (const Layer& l : L) {
-                if (away(l.il)) continue;
+                if (away(l.il) || (chain.draft_owner() && l.mtp)) continue;
                 std::string mask;
                 for (int e = 0; e < l.n_exp; ++e) mask += l.slot[(size_t) e] >= 0 ? 'G' : cold_id(l.il, e) ? 'S' : 'R';
                 if (!fixed_placement.empty() && mask != fixed_placement[(size_t) l.il]) {
@@ -11525,6 +11588,8 @@ struct Model::Impl {
     }
 
     void reset() {
+        if (chain.dspark) part_clear_draft();
+        if (chain.draft_prefix()) part_mtp_pos = 0;
         if (part_link()) part_mirror(part::kReset, part::Writer());
         pos = 0;
         toks.clear();
@@ -11559,25 +11624,30 @@ struct Model::Impl {
     }
     void snap_into(Check& c) {
         c.pos = pos;
+        // v9 uses these checkpoints for three additional MTP rings. Do not
+        // advertise a position when any of the asynchronous copies failed.
+        const auto checked = [&](cudaError_t status) {
+            if (status != cudaSuccess && chain.draft_prefix()) c.pos = -1;
+        };
         c.win.resize(L.size());
         c.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            checked(cudaSetDevice(d.id));
             c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
+            checked(cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st));
             if (l.c_kv) {
                 c.comp[2 * i].resize((size_t) l.ratio * g.hd);
                 c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
+                checked(cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st));
+                checked(cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
+                                        cudaMemcpyDeviceToHost, d.st));
             }
         }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            checked(cudaSetDevice(d.id));
+            checked(cudaStreamSynchronize(d.st));
         }
     }
 
@@ -11667,26 +11737,36 @@ struct Model::Impl {
     }
 
     bool restore(int64_t limit) {
+        if (chain.dspark) part_clear_draft();
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
+        bool copied = true;
+        const auto checked = [&](cudaError_t status) {
+            if (status != cudaSuccess && chain.draft_prefix()) copied = false;
+        };
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                checked(cudaSetDevice(d.id));
+                checked(cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st));
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    checked(cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st));
+                    checked(cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
+                                            cudaMemcpyHostToDevice, d.st));
                 }
             }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            checked(cudaSetDevice(d.id));
+            checked(cudaStreamSynchronize(d.st));
+        }
+        if (!copied) {
+            part_mtp_pos = -1;
+            return false;
         }
         pos = c.pos;
+        if (chain.draft_prefix() && chain.draft_owner()) part_mtp_pos = pos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         slot_held = false;
@@ -11751,7 +11831,12 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        const size_t need = slot_bytes(pics.size());
+        if (chain.prefix && need > ChainPrefix::max_bytes) {
+            err = "chain prefix exceeded the RAM limit";
+            return 0;
+        }
+        out.assign(need, 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
@@ -11775,7 +11860,10 @@ struct Model::Impl {
         }
         for (Dev& d : devs) {   // (the devices' work ends before their state is read)
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess && chain.prefix) {
+                err = "chain prefix save: device synchronization failed";
+                return 0;
+            }
         }
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
@@ -11807,13 +11895,13 @@ struct Model::Impl {
             const int di = L[(size_t) s.layer].dev;
             const uint8_t* ckv = s.ckv[(size_t) di];
             const uint8_t* ik = s.ik[(size_t) di];   // (a pack whose sources are not index sources: none, zeros)
-            if (ckv == nullptr) {
+            if (ckv == nullptr && !(chain.prefix && ik != nullptr)) {
                 err = "source layer " + std::to_string(s.layer) + "'s rows are not on its device";
                 return 0;
             }
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
             cudaSetDevice(devs[(size_t) di].id);
-            if (cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            if ((ckv != nullptr && cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess) ||
                 (ik != nullptr && cudaMemcpy(p + off + cb, ik, ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
                 err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                 return 0;
@@ -11894,6 +11982,10 @@ struct Model::Impl {
         }
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
+        if (chain.prefix && toks_in != shared_start.ids) {
+            err = "chain prefix token mismatch";
+            return false;
+        }
         off += (size_t) n * 4;
         std::vector<PicMark> marks;
         {
@@ -11928,7 +12020,10 @@ struct Model::Impl {
         }
         for (Dev& d : devs) {   // (their work ends before the state is written over)
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess && chain.prefix) {
+                err = "chain prefix restore: device synchronization failed";
+                return false;
+            }
         }
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
@@ -12116,6 +12211,7 @@ struct Model::Impl {
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        if (chain.lossy()) id << " prefill_h=" << chain.prefill_name();
         return id.str();
     }
 
@@ -12434,15 +12530,17 @@ struct Model::Impl {
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
         return r != nullptr ? r : token_row(tk);
     }
-    bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
+    bool in_image(int64_t p) const {
+        return part_image_row(p) || (img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr);
+    }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
     int32_t ctok(int64_t p, int tk) const {
-        if (tk == img_tok && image_row(p) != nullptr) return -1;
+        if (part_image_row(p) || (tk == img_tok && image_row(p) != nullptr)) return -1;
         return tk < pk.eg_vocab ? pk.eg_map[(size_t) tk] : 0;
     }
     // a chunk's image rows (route()'s bits); false: none
     bool vl_bits(int64_t p0, int T, VlBits& b) const {
-        if (imgs.empty()) return false;
+        if (imgs.empty() && part_image_tags.empty()) return false;
         std::memset(&b, 0, sizeof b);
         bool any = false;
         for (int t = 0; t < T && t < kVlRows; ++t)
@@ -18359,6 +18457,12 @@ struct Model::Impl {
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (chain.enabled() && part_trace()) {
+                        const auto ns = (uint64_t) (lt.c_ms * 1e6);
+                        chain_lane_ns.fetch_add(ns, std::memory_order_relaxed);
+                        if (l.il == 14) chain_l14_ns.fetch_add(ns, std::memory_order_relaxed);
+                        chain_lane_entries.fetch_add(ents.size(), std::memory_order_relaxed);
+                    }
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
@@ -19792,6 +19896,10 @@ struct Model::Impl {
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
         if (g.n_mtp == 0 || n <= 0) return true;
+        if (chain.draft_prefix() && n < g.win && p0 != part_mtp_pos) {
+            err = "chain v9: noncontiguous MTP seed";
+            return false;
+        }
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
             return false;
@@ -19848,12 +19956,17 @@ struct Model::Impl {
                 ext_to_ring(d.ext, l.win, p0 + a, g.win, na, HD, d.st);
             }
         }
+        if (chain.draft_prefix()) part_mtp_pos = p0 + n;
         return true;
     }
 
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
                int top_k, float min_p, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min,
                int min_n) {
+        if (!part_mtp_ready()) {
+            err = "chain v9: stale MTP state";
+            return false;
+        }
         if (part_link())
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
@@ -22531,7 +22644,7 @@ struct Model::Impl {
             const bool part_in = part_srv && part_lo < g.nl && L[(size_t) part_lo].dev == di;
             if (part_in) {   // (a part server: chunk k's rows from the front - the sources' first, before any layer)
                 c.at.store("waiting for the front's rows", std::memory_order_relaxed);
-                if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
+                if (!part_chunk_in(run, k, err)) return err == kHalted ? halt_end(di, err) : false;
                 if (!part_src_h2d(*prx_hold[k % 2], di, s, err)) return false;
             }
             for (int il = 0; il < g.nl; ++il) {
@@ -22964,7 +23077,7 @@ struct Model::Impl {
         std::vector<float> acc, row;
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
-            if (!forward(tokens + a, T, every ? T : (a + T == n ? logits_rows : 0), err)) return false;
+            if (!forward(tokens + a, T, every ? T : (a + T == n ? logits_rows : 0), err, -1, true)) return false;
             if (every) {
                 if (!logits(row)) {
                     err = "feed_windows: the window's logits could not be read";
@@ -23923,6 +24036,7 @@ struct Model::Impl {
         return true;
     }
     int yoco_layer() const {
+        if (chain.draft_prefix()) return -1;   // v9 takes all taps through the exact cut
         if (yoco_mode() == 0 || chunk <= 0 || g.nl < 2 || (int) g.ratios.size() < g.nl) return -1;
         int yl = -1;
         for (int il = 0; il < g.nl && yl < 0; ++il)
@@ -24096,6 +24210,7 @@ struct Model::Impl {
                 }
             }
         }
+        chain.fit_draft_window(fp.ends, g.win);
         if (fp.skip >= 0 && o.verbose && !fp.cone.empty())
             std::fprintf(stderr, "ds4: prompt cone: layer %d from row %d (KV-only before it), layer %d from row %d\n",
                          yl, fp.cone.front(), g.nl - 1, fp.cone.back());
@@ -24164,6 +24279,13 @@ struct Model::Impl {
             run.p0.push_back(pos + (b0 - x0));
             run.T.push_back(fp.ends[(size_t) k] - b0);
             run.seq.push_back(++win_seq);
+        }
+        // Only a complete, unskipped run may seed v9. In-run checkpoints
+        // capture the trunk at an earlier row but the drafter at the run's end.
+        if (chain.draft_prefix() && (k0 != 0 || !run_end || fp.skip >= 0 || snap_slot >= 0 ||
+                                     inner != nullptr || run.T.back() < std::min(n, g.win))) {
+            err = "chain v9 requires a full MTP seed and separate checkpoints";
+            return false;
         }
         // (a part: the chunks before the cut skip as the whole run's do, the cut's chunk is cut where it is; past it
         //  no skip)
@@ -24815,7 +24937,7 @@ struct Model::Impl {
         return true;
     }
 
-    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1, bool prefill = false) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -24849,6 +24971,12 @@ struct Model::Impl {
         // left of their reads by then is the window's Engram time
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
+        const bool trace_window = chain.enabled() && part_trace();
+        const int64_t io0 = trace_window ? eg_io_ns.load() : 0;
+        const uint64_t cpu0 = trace_window ? chain_lane_ns.load() : 0;
+        const uint64_t l140 = trace_window ? chain_l14_ns.load() : 0;
+        const uint64_t entries0 = trace_window ? chain_lane_entries.load() : 0;
+        const uint64_t ssd0 = trace_window ? cold_cpu_bytes.load() : 0;
         for (int li = 0; li < pk.eg_layers; ++li) {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
@@ -24866,6 +24994,14 @@ struct Model::Impl {
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on;   // (every decode window - the verify windows too: the T==1-only gate left DSpark's
                                  //  rare resting steps the whole profile, see prof_mark)
+        if (trace_window && prof_on) {
+            // Optional sampling of the existing event profiler. Keep normal DS4_PROF behavior by default.
+            static const int every = [] {
+                const char* n = std::getenv("MAYA_DS4_CHAIN_PROF_EVERY");
+                return n ? std::max(1, std::atoi(n)) : 1;
+            }();
+            prof_window = p0 % every == 0;
+        }
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
@@ -24877,7 +25013,7 @@ struct Model::Impl {
         st.layer_ms += now_ms() - tl;
         const int64_t tx_start = part_tx_bytes;
         const double tx_ms = part_net_ms;
-        if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
+        if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err, prefill)) {
             part_failed = true;
             return false;
         }
@@ -24889,11 +25025,20 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
-        st.head_ms += now_ms() - th;
-        if (chain.enabled() && part_trace())
+        const double head_sync_ms = now_ms() - th;
+        st.head_ms += head_sync_ms;
+        if (trace_window)
             std::fprintf(stderr, "ds4 chain: stage=%d op=window pos=%lld tokens=%d tx_bytes=%lld "
                          "send_ms=%.3f wall_ms=%.3f\n", chain.stage, (long long) p0, T,
                          (long long) (part_tx_bytes - tx_start), part_net_ms - tx_ms, now_ms() - tl);
+        if (trace_window) {
+            std::fprintf(stderr, "ds4 chain: stage=%d op=service pos=%lld tokens=%d lane_ms=%.3f l14_ms=%.3f "
+                         "entries=%llu logical_ssd=%llu eg_io_ms=%.3f eg_wait_ms=%.3f setup_ms=%.3f sync_ms=%.3f\n",
+                         chain.stage, (long long) p0, T, (chain_lane_ns.load() - cpu0) / 1e6,
+                         (chain_l14_ns.load() - l140) / 1e6, (unsigned long long) (chain_lane_entries.load() - entries0),
+                         (unsigned long long) (cold_cpu_bytes.load() - ssd0), (eg_io_ns.load() - io0) / 1e6,
+                         (eg_wait_ns.load() - eg_w0) / 1e6, tl - te, head_sync_ms);
+        }
         prof_collect(false);
         pos += T;
         st.tokens += T;
@@ -28296,7 +28441,26 @@ bool Model::part_serve(int port, std::string& err) { return p_->part_serve(port,
 bool Model::rhelper_serve(std::string& err) { return p_->rhelper_serve(err); }
 std::string Model::pool_line() const { return p_->pc != nullptr && !p_->part_srv ? p_->part_stats() : std::string(); }
 bool Model::pool_front() const { return p_->front_only; }
+bool Model::chain_vision() const { return p_->chain.vision(); }
 bool Model::pool_lost() const { return p_->front_dead; }
+bool Model::chain_prefix_enabled() const { return p_->chain.prefix; }
+ChainPrefix::Use Model::chain_prefix_plan(const std::vector<int>& prompt, int64_t shared, bool cold) const {
+    if (!p_->chain.prefix || p_->chain.stage != 1) return ChainPrefix::Use::none;
+    return p_->shared_start.plan(prompt, shared, cold);
+}
+bool Model::chain_prefix_exchange(ChainPrefix::Use use, const std::vector<int>& prompt, int64_t shared,
+                                  std::string& err) {
+    const uint32_t op = use == ChainPrefix::Use::keep ? part::kPrefixKeep : part::kPrefixTake;
+    int64_t ack = 0;
+    if (use != ChainPrefix::Use::none && chain_prefix_plan(prompt, shared, false) == use &&
+        p_->part_prefix(op, prompt.data(), shared, ack)) {
+        if (!ack) std::fprintf(stderr, "ds4 chain: prefix over RAM limit, not kept\n");
+        return true;
+    }
+    p_->part_lost("shared prefix transaction failed");
+    err = "MAYA_DS4_CHAIN: lost a stage; shared prefix transaction failed";
+    return false;
+}
 int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb, std::string& msg, std::string& err) {
     Pack pk;
     if (!pk.load(pack, err)) return -1;
@@ -28518,7 +28682,8 @@ void Model::begin_request() {
     //  other idle, its launches behind the driver's lock the loading thread held)
     p_->blas_wait();
     p_->begin_request();
-    p_->part_pre.have = false;
+    if (p_->chain.draft_prefix()) p_->part_clear_draft();
+    else p_->part_pre.have = false;
     if (p_->part_link()) p_->part_mirror(part::kBegin, part::Writer());
 }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
@@ -28582,7 +28747,7 @@ void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
 }
-int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+int Model::draft_block() const { return has_drafter() ? p_->g.d_block : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
     Impl& p = *p_;
@@ -28602,7 +28767,7 @@ bool Model::drafts_sampled() const { return p_->drafts_q; }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
-bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
+bool Model::has_drafter() const { return p_->g.n_mtp > 0 || p_->chain.dspark; }
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }

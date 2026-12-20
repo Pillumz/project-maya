@@ -1855,13 +1855,22 @@ struct FastIq2Cfg {
 static const FastIqCfg& fast_iq1m_cfg();
 static const FastIqCfg& fast_iq1s_cfg();
 static const FastIq2Cfg& fast_iq2xxs_cfg();
+#if !defined(MAYA_LING_SWIGLU) && !defined(MAYA_NO_AVX512VNNI) && (defined(__GNUC__) || defined(__clang__))
+#define DS4_IQ2_LUT 1
+namespace iq2_lut { static bool enabled(); }
+#endif
 #endif
 
 void iq_cpu_prepare_rows(int type) {
 #if defined(IQ_X86)
     if (type == GGML_TYPE_IQ1_M) (void) fast_iq1m_cfg();
     else if (type == GGML_TYPE_IQ1_S) (void) fast_iq1s_cfg();
-    else if (type == GGML_TYPE_IQ2_XXS) (void) fast_iq2xxs_cfg();
+    else if (type == GGML_TYPE_IQ2_XXS) {
+        (void) fast_iq2xxs_cfg();
+#ifdef DS4_IQ2_LUT
+        (void) iq2_lut::enabled();
+#endif
+    }
 #endif
     // Keep all original checks and fallback decisions; only their first-use time moves to load.
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
@@ -1977,6 +1986,10 @@ static bool iq1v_check_exact(int type, Fn&& fn, int nt = 3) {
         }
     return true;
 }
+
+#ifdef DS4_IQ2_LUT
+#include "ds4_iq2xxs_lut.inc"
+#endif
 
 static const FastIqCfg& fast_iq1m_cfg() {
     static const FastIqCfg cfg = [] {
@@ -2123,8 +2136,13 @@ static bool fast_iq2xxs_use(int nt) {
 
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
+#ifdef DS4_IQ2_LUT
+    const bool lut = f.tg == GGML_TYPE_IQ2_XXS && iq2_lut::use(f, nt);
+#else
+    constexpr bool lut = false;
+#endif
 #if defined(IQ_X86) && !defined(MAYA_LING_SWIGLU)
-    if (r1 > r0 && nt > 0) {
+    if (!lut && r1 > r0 && nt > 0) {
         if (f.tg == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq1m_cfg().fma != 0);
             return;
@@ -2139,7 +2157,7 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         }
     }
 #endif
-    if (r1 > r0 && own_nt(f.tg, nt)) {   // (native_gu_rows_split's epilogue, on the same values)
+    if (r1 > r0 && (lut || own_nt(f.tg, nt))) {   // (native_gu_rows_split's epilogue, on the same values)
         const int nr = r1 - r0;
         thread_local std::vector<float> buf;
         thread_local std::vector<float*> go, uo;
@@ -2150,8 +2168,16 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             go[(size_t) t] = buf.data() + (size_t) t * nr;
             uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
         }
-        own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
-        own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+#ifdef DS4_IQ2_LUT
+        if (lut) {
+            iq2_lut::rows(gate, f.gu_row, f.n_embd, act[0], go[0], r0, r1);
+            iq2_lut::rows(up, f.gu_row, f.n_embd, act[0], uo[0], r0, r1);
+        } else
+#endif
+        {
+            own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
+            own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+        }
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < nr; ++r) {
                 float g = go[(size_t) t][r], u = uo[(size_t) t][r];
@@ -2183,6 +2209,11 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
+#ifdef DS4_IQ2_LUT
+        // Short down bands did not benefit from the table setup.
+        if (f.td == GGML_TYPE_IQ2_XXS && r1 - r0 >= 64 && iq2_lut::use(f, nt))
+            return iq2_lut::rows(down, f.d_row, f.n_ff, hq[0], out[0] + r0, r0, r1);
+#endif
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
             return;
