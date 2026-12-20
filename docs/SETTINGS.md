@@ -3398,6 +3398,14 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
 
+## NemoChonk Nano: IQ3_S on hybrid CPUs
+
+| Setting | Default | Effect |
+|---|---|---|
+| `MAYA_NC_IQ_CPU_TIER=avxvnni-hybrid` | `auto` (one choice for the whole process) | On Linux x86-64 with the AVX-VNNI tier, benchmark gather and blend separately on one allowed CPU from each of the kernel's `cpu_core` and `cpu_atom` lists. Only IQ3_S × Q8_K rows use the per-class result. |
+
+The startup probe runs on a short-lived thread. Both classes must be visible to the initializing thread and prefer different kernels by more than 5% in both measurement orders. Otherwise the normal auto choice stands. The engine reports the selected mapping in the CPU tier name. Compare with `avxvnni-gather` and `avxvnni-blend` under the same affinity. Restart after changing CPU masks or topology.
+
 ## NemoChonk Nano: the CPU lane's flow pipeline
 
 On one socket, the CPU lane runs a layer's RAM experts as one "flow": a single barrier, with every thread taking the

@@ -5,7 +5,7 @@
 //     * IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ4_XS  -> block_q8_K (1 float scale per 256 elems, ggml-exact)
 //     * Q2_K, Q3_K, Q4_K, Q6_K, MXFP4                    -> block-32 INT8 activations
 // - Multi-tier runtime ISA dispatch (auto-selected by <2 ms startup microbenchmark, overridable via
-//   MAYA_NC_IQ_CPU_TIER=scalar|avx2|avx2-gather|avxvnni|avxvnni-gather|avx512-vbmi|avx512bw|auto):
+//   MAYA_NC_IQ_CPU_TIER=scalar|avx2|avx2-gather|avxvnni|avxvnni-gather|avxvnni-hybrid|avx512-vbmi|avx512bw|auto):
 //     * AVX-512 BW + VBMI + BITALG + VNNI (Zen 5, Ice Lake+):
 //         - IQ3_S: two 512B nibble tables in 16 ZMM registers (8 vpermi2b look up all 64 indices, 0 gathers) + vpdpwssd
 //         - IQ3_XXS: 256 12-bit code words in 8 ZMM registers (vpermi2w + vpmultishiftqb, 0 gathers) + vpdpwssd
@@ -57,6 +57,13 @@
      (defined(__clang__) && __clang_major__ >= 12) || \
      (defined(_MSC_VER) && _MSC_VER >= 1930))
 #define NC_IQ_AVXVNNI 1
+#if defined(__linux__) && defined(__x86_64__)
+#include "nc_iq_hybrid.h"
+#include <fstream>
+#include <system_error>
+#include <thread>
+#define NC_IQ_HYBRID 1
+#endif
 #endif
 
 #if defined(NC_IQ_X86) && (defined(__GNUC__) || defined(__clang__))
@@ -2240,6 +2247,55 @@ double bench_q8k_ops(const IqCpuOps & ops) {
     return best_us;
 }
 
+#if defined(NC_IQ_HYBRID)
+IqCpuOps hybrid_vnni_ops(const IqCpuOps & gather, const IqCpuOps & blend, const IqCpuOps & fallback) {
+    iq_hybrid::Classes cores;
+    cpu_set_t allowed;
+    std::string p, e;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 ||
+        !std::getline(std::ifstream("/sys/devices/cpu_core/cpus"), p) ||
+        !std::getline(std::ifstream("/sys/devices/cpu_atom/cpus"), e) ||
+        !cores.init(p, e, allowed)) { return fallback; }
+
+    // Keep the caller's affinity intact even on failure. Probe one allowed
+    // sibling of each class, reversing the order to check for timing noise.
+    auto probe = [&](int cpu) -> RowsFn {
+        cpu_set_t pin;
+        CPU_ZERO(&pin);
+        CPU_SET(cpu, &pin);
+        if (sched_setaffinity(0, sizeof(pin), &pin) != 0 || sched_getcpu() != cpu ||
+            !detect_iq_cpu().avxvnni) { return nullptr; }
+        const double g1 = bench_q8k_ops(gather), b1 = bench_q8k_ops(blend);
+        const double b2 = bench_q8k_ops(blend), g2 = bench_q8k_ops(gather);
+        if (sched_getcpu() != cpu) { return nullptr; }
+        if (g1 * 1.05 < b1 && g2 * 1.05 < b2) { return gather.rows_q8k; }
+        if (b1 * 1.05 < g1 && b2 * 1.05 < g2) { return blend.rows_q8k; }
+        return nullptr;
+    };
+    RowsFn p_rows = nullptr, e_rows = nullptr;
+    try {
+        std::thread worker([&] {
+            p_rows = probe(cores.p_cpu);
+            e_rows = probe(cores.e_cpu);
+        });
+        worker.join();
+    } catch (const std::system_error &) { return fallback; }
+    if (!p_rows || !e_rows || p_rows == e_rows) { return fallback; }
+
+    // Published once by get_iq_ops(). The submitting thread may migrate between calls.
+    static const iq_hybrid::Dispatch<RowsFn> dispatch(cores, p_rows, e_rows, fallback.rows_q8k);
+    IqCpuOps ops = fallback;
+    ops.name = p_rows == gather.rows_q8k ? "AVX-VNNI+P-gather+E-blend" : "AVX-VNNI+P-blend+E-gather";
+    ops.rows_q8k = [](uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
+                      const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
+        const bool iq3_s = type == T_IQ3_S;
+        const RowsFn rows = dispatch.select(iq3_s, iq3_s ? sched_getcpu() : -1);
+        rows(type, w, rb, k, r0, r1, acts, c, ys, check_nz);
+    };
+    return ops;
+}
+#endif
+
 IqCpuOps resolve_iq_ops() {
     (void) iq_tabs();
     const char * env = std::getenv("MAYA_NC_IQ_CPU_TIER");
@@ -2313,7 +2369,13 @@ IqCpuOps resolve_iq_ops() {
 #endif
 #if defined(NC_IQ_AVXVNNI)
     if (f.avxvnni) {
-        return (bench_q8k_ops(ops_vnni_gather) <= bench_q8k_ops(ops_vnni_blend)) ? ops_vnni_gather : ops_vnni_blend;
+        const auto & best = (bench_q8k_ops(ops_vnni_gather) <= bench_q8k_ops(ops_vnni_blend)) ? ops_vnni_gather : ops_vnni_blend;
+#if defined(NC_IQ_HYBRID)
+        if (env && std::strcmp(env, "avxvnni-hybrid") == 0) {
+            return hybrid_vnni_ops(ops_vnni_gather, ops_vnni_blend, best);
+        }
+#endif
+        return best;
     }
 #endif
     {
@@ -2359,11 +2421,20 @@ int iq_cpu_tier_selftest(bool verbose) {
 #if defined(NC_IQ_X86) && defined(NC_IQ_HAS_AVX512)
     const IqCpuFeatures f = detect_iq_cpu();
     if (!f.avx2 || !iq_tabs().ok_3s) { return -1; }
-    RowsFn tiers[2] = {nullptr, nullptr};
-    const char * names[2] = {"AVX-512-BW+VNNI", "AVX-512-VBMI+VNNI"};
+    RowsFn tiers[5] = {};
+    const char * names[] = {"AVX-512-BW+VNNI", "AVX-512-VBMI+VNNI", "AVX-VNNI", "AVX-VNNI+gather", "selected"};
     if (f.avx512_bw) { tiers[0] = avx512bw::dispatch_q8k; }
     if (f.avx512_z && iq_tabs().ok_3x) { tiers[1] = avx512z::dispatch_q8k; }
-    if (!tiers[0] && !tiers[1]) { return -1; }
+#if defined(NC_IQ_AVXVNNI)
+    if (f.avxvnni) {
+        tiers[2] = avx2::vnni::dispatch_q8k<false>;
+        tiers[3] = avx2::vnni::dispatch_q8k<true>;
+    }
+#endif
+    if (!tiers[0] && !tiers[1] && !tiers[2]) { return -1; }
+    // Scalar accumulates in a different order; only SIMD results are bit-exact here.
+    const RowsFn selected = get_iq_ops().rows_q8k;
+    if (selected != rows_q8k_scalar) { tiers[4] = selected; }
     uint32_t s = 12345u;
     auto rnd = [&s] { s = s * 1664525u + 1013904223u; return s >> 8; };
     int bad = 0;
@@ -2389,7 +2460,7 @@ int iq_cpu_tier_selftest(bool verbose) {
         const uint8_t * ap[4];
         for (int t = 0; t < 4; ++t) { ap[t] = reinterpret_cast<const uint8_t *>(act.data() + (size_t) t * nb); }
         const int ranges[4][2] = {{0, N}, {3, N - 2}, {5, 6}, {7, 10}};
-        for (int ti = 0; ti < 2; ++ti) {
+        for (int ti = 0; ti < 5; ++ti) {
             if (!tiers[ti]) { continue; }
             for (int c = 1; c <= 4; ++c) {
                 for (int nz = 0; nz <= 1; ++nz) {
@@ -2417,8 +2488,8 @@ int iq_cpu_tier_selftest(bool verbose) {
         }
     }
     if (verbose) {
-        std::fprintf(stderr, "iq tier selftest: %s%s vs AVX2: %d mismatching outputs\n", tiers[0] ? names[0] : "",
-                     tiers[1] ? (tiers[0] ? " and AVX-512-VBMI+VNNI" : names[1]) : "", bad);
+        std::fprintf(stderr, "iq tier selftest: selected %s, VNNI tiers vs AVX2: %d mismatching outputs\n",
+                     iq_cpu_tier_name(), bad);
     }
     return bad;
 #else
