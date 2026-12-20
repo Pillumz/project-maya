@@ -3415,12 +3415,13 @@ those already take the two-pass path.
 When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the
 switched-out conversation's full state (sparse-attention KV cache in its active F16/Q8/F32 format, indexer KV,
 GDP recurrent/conv state, optional MTP state, and restore points) in host RAM so resuming it later reads only the new
-turn's tokens instead of re-prefilling from token 0. On clean shutdown (`QUIT`), parked and live conversations are
+turn's tokens instead of re-prefilling from token 0. By default, on clean shutdown (`QUIT`), parked and live text-only conversations are
 written with CRC-32 checksums to a `.ncslots` file on disk and reloaded on the next start when the model, engine
 version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, and SYCL), including `--kv auto`,
 `--kv-streaming on`, and multi-GPU TP/pipeline layouts.
 
 - `MAYA_NC_SLOT_KEEP` (default `0`): `1` enables RAM parking on conversation switches and `.ncslots` disk persistence across restarts.
+- `MAYA_NC_SLOT_RAM_ONLY` (default `0`): with parking enabled, set to `1` to keep sessions only until the engine exits. Neither the slot file nor its `.tmp` is read, written, or removed, even with `MAYA_NC_SLOT_FILE` or `MAYA_Q4_SLOT_FILE` set.
 - `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
 - `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
 - `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).

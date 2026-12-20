@@ -225,6 +225,9 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
     if backend in ("cuda", "hip", "sycl"):
         cmd += ["--gpus", "0"]
     env = dict(os.environ)
+    for name in list(env):
+        if name.startswith(("MAYA_NC_SLOT_", "MAYA_Q4_SLOT_")):
+            del env[name]
     if extra_env:
         env.update(extra_env)
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -266,6 +269,7 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
     p.stdin.write("QUIT\n")
     p.stdin.flush()
     p.wait(timeout=30)
+    assert p.returncode == 0, p.returncode
     return results
 
 
@@ -472,6 +476,47 @@ def main() -> int:
             assert warm_res[5][0] == cold_res[4][0], (be, "text-only parity", warm_res[5][0], cold_res[4][0])
             print(f"[{be}] picture prefix reuse PASS (reused: add2={warm_res[1][1]}, add3={warm_res[2][1]}, "
                   f"replace={warm_res[3][1]}, text={warm_res[5][1]})")
+
+            # Real parked states: B shares no tokens with A. Return, then replace the second picture
+            # and finally remove both, keeping the exact same token IDs and supplying no explicit marks.
+            changed = d / "changed.mmi1"
+            write_mmi1(changed, [(pic1_at, rgb1), (pic2_at, rgb3)])
+            other = ("GEN", [31, 30, 29, 28, 27], None, "")
+            original = ("GENI", p_add2, m_p2, "")
+            replacement = ("GENI", p_add2, changed, "")
+            removed = ("GEN", p_add2, None, "")
+            refs = run_serve_geni_multi(a.engine, gguf, mmproj, be, [
+                ("GENI", p_add2, changed, "cold=1"), ("GEN", p_add2, None, "cold=1"),
+            ])
+            slot = d / f"{be}.ncslots"
+            parking = {"MAYA_NC_SLOT_KEEP": "1", "MAYA_NC_SLOT_MIN": "1", "MAYA_NC_SLOT_CAP": "1",
+                       "MAYA_Q4_SNAPSHOT_MIB": "64"}
+            private = {**parking, "MAYA_NC_SLOT_RAM_ONLY": "1"}
+            res = run_serve_geni_multi(a.engine, gguf, mmproj, be, [
+                original, other, original, other, replacement, other, removed,
+            ], {**private, "MAYA_NC_SLOT_FILE": str(slot)})
+            assert [r[1] for r in res] == [0, 0, len(p_add2) - 1, 4, pic2_at, 4, pic1_at], res
+            assert res[2][0] == cold_res[0][0] and res[4][0] == refs[0][0] and res[6][0] == refs[1][0], res
+            assert not slot.exists() and not pathlib.Path(str(slot) + ".tmp").exists()
+
+            # With RAM_ONLY unset a restart reuses text. RAM_ONLY must neither load that valid file
+            # nor write or clean up anything, including under the default path and the legacy alias.
+            disk = {**parking, "MAYA_NC_SLOT_FILE": str(slot)}
+            run_serve_geni_multi(a.engine, gguf, mmproj, be, [other], disk)
+            restarted = run_serve_geni_multi(a.engine, gguf, mmproj, be, [other], disk)
+            assert restarted[0][1] == len(other[1]) - 1, restarted
+            saved = slot.read_bytes()
+            for name in ("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE", None):
+                path = slot if name else pathlib.Path(str(gguf) + ".ncslots")
+                path.write_bytes(saved)
+                tmp = pathlib.Path(str(path) + ".tmp")
+                tmp.write_bytes(b"untouched")
+                env = {**private, name: str(path)} if name else private
+                result = run_serve_geni_multi(a.engine, gguf, mmproj, be, [other, removed], env)
+                assert result[0][1] == 0 and path.read_bytes() == saved and tmp.read_bytes() == b"untouched", name
+                path.unlink()
+                tmp.unlink()
+            print(f"[{be}] parked picture return/replace/remove and RAM-only slot isolation PASS")
 
             # 6. Issue #1915 Part A: STOP cancel during vision + MAYA_NC_VISION_CPU=1 fallback parity
             test_stop_during_vision(a.engine, gguf, mmproj, be, p_base, m_p1)
