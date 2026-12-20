@@ -1465,6 +1465,7 @@ struct serve_session::impl {
         c.keep_max      = o.keep_max;
         c.keep_bytes    = o.keep_bytes;
         c.keep_min      = o.keep_min;
+        c.keep_branches = o.keep_branches;
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;

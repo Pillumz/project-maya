@@ -118,6 +118,7 @@ struct serve_options {
                                                  // keep's still is, with backend::state_io)
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
+    bool                 keep_branches  = false; // retain divergent parked histories in RAM-only mode
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold

@@ -46,6 +46,7 @@ struct convo_options {
     int      keep_max      = 0;           // conversations set aside besides the live one (0: none, PAUSE keep's one)
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)
+    bool     keep_branches = false;       // retain a parked history when borrowing only a prefix
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold

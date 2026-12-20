@@ -456,7 +456,7 @@ struct convo::impl {
 
     // The live sequence becomes c (taken out of the list by the caller). Throws after cleaning up: the live
     // sequence is then empty.
-    void take_back(kept_conv c) {
+    void take_back(const kept_conv & c) {
         free_all_points();
         try {
             be.seq_read(get_seq(), c.state.data(), c.state.size());
@@ -533,11 +533,19 @@ struct convo::impl {
                 pinned = false;
             }
             try {
-                take_back(std::move(c));
+                take_back(c);
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
             r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
+            // A switch can borrow just a shared root from an unrelated parked history. As for a
+            // live rollback, retain a substantial unused suffix. Move the original bytes back
+            // without refreshing their LRU age. Failed reads leave live empty; pins are one-shot.
+            if (o.keep_branches && o.keep_max > 0 && !c.pinned && !live.empty() &&
+                (int64_t) c.hist.size() - r_live >= o.keep_min) {
+                kept.push_back(std::move(c));
+                kept_b += kept.back().bytes();
+            }
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;
