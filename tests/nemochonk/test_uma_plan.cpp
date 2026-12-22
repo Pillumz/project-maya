@@ -217,6 +217,35 @@ void test_pin_limit_unpinned_cpu_moe_vs_pinned() {
     check(!nc::cpu_moe_dims_supported(0, 256, true), "cpu_moe_dims: IQ L=0 rejected");
 }
 
+void test_resident_experts() {
+    constexpr uint64_t MiB = 1ull << 20;
+    constexpr uint64_t kv = 2304 * MiB;
+    constexpr uint64_t pair = 2703360;
+    constexpr uint64_t main = (14336 - 30) * pair;
+    constexpr uint64_t need = main + (512 - 1) * pair;
+    uint64_t budget = nc::uma_host_ram_budget(62 * GiB, 48940 * MiB, {}, {}) - kv;
+    check(budget < main, "desktop sample spills main experts with the stock reserve");
+    check(nc::plan_resident_experts(budget, need, kv, 62 * GiB, -1, -1, false, true) && budget == need,
+          "cover actual GPU remainder including MTP without charging host KV twice");
+    budget = nc::uma_host_ram_budget(62 * GiB, 32 * GiB, {}, {}) - kv;
+    check(nc::plan_resident_experts(budget, need, kv, 62 * GiB, -1, -1, false, true) && budget == need,
+          "background memory may be reclaimed even when MemAvailable is below demand");
+    budget = main;
+    check(nc::plan_resident_experts(budget, need, kv, need + kv, -1, -1, false, true) && budget == need,
+          "MTP alone needs extra space");
+    budget = 42 * GiB;
+    check(nc::plan_resident_experts(budget, need, kv, 62 * GiB, -1, -1, false, true) && budget == 42 * GiB,
+          "leave sufficient automatic budget unchanged");
+    budget = 0;
+    check(!nc::plan_resident_experts(budget, need, kv, need + kv - 1, -1, -1, false, true), "physical RAM");
+    check(!nc::plan_resident_experts(budget, need, kv, 0, -1, -1, false, true), "missing physical RAM");
+    check(!nc::plan_resident_experts(budget, need, kv, 62 * GiB, 0, -1, false, true), "manual RAM");
+    check(!nc::plan_resident_experts(budget, need, kv, 62 * GiB, -1, 50, false, true), "manual percentage");
+    check(!nc::plan_resident_experts(budget, need, kv, 62 * GiB, -1, -1, true, true), "mmap");
+    check(!nc::plan_resident_experts(budget, need, kv, 62 * GiB, -1, -1, false, false), "pinned RAM");
+    check(budget == 0, "invalid combinations never raise the budget");
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +254,7 @@ int main() {
     test_large_bios_carveout_preserved();
     test_mixed_apu_plus_discrete_gpu();
     test_pure_discrete_unchanged();
+    test_resident_experts();
     test_unknown_sysfs_container_vs_windows();
     test_pin_limit_unpinned_cpu_moe_vs_pinned();
     if (g_fail) {
