@@ -21931,6 +21931,22 @@ class cuda_backend final : public backend {
                 }
             }
 
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            // Do this before allocating an SSD staging ring or dividing RAM into layer quotas.
+            const bool resident_experts = env_flag("MAYA_NC_RESIDENT_EXPERTS") == 1;
+            if (resident_experts) {
+                const uint64_t automatic = ram_exp_rem;
+                if (devs_.size() != 1 || devs_[0].integrated ||
+                    !plan_resident_experts(ram_exp_rem, total_offload_bytes, kv_ram_planned_bytes_,
+                                           ram_total, opt.ram_gb, exp_ram_pct, mmap_exp_env == 1,
+                                           ram_experts_unpinned)) {
+                    throw error("cuda backend: incompatible resident expert plan or insufficient physical RAM");
+                }
+                std::fprintf(stderr, "resident experts: auto=%llu need=%llu host_kv=%llu bytes\n",
+                             (unsigned long long) automatic, (unsigned long long) total_offload_bytes,
+                             (unsigned long long) kv_ram_planned_bytes_);
+            }
+#endif
             const int rids_slots = std::max<int>(batch_max_, pre_hip_batch_max) * (int) std::max<uint32_t>(1, k_);
             int ssd_slots  = std::min<int>(rids_slots, (int) std::max<uint32_t>(1, n_exp_));
 #if defined(MAYA_USE_HIP)
@@ -22111,6 +22127,11 @@ class cuda_backend final : public backend {
             if ((token_embd_on_host_ || token_embd_mapped_d_ != nullptr) && m.token_embd) {
                 total_model_bytes += m.token_embd->nbytes;
             }
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (resident_experts && any_ssd) {
+                throw error("cuda backend: resident expert allocation left experts on SSD");
+            }
+#endif
             any_ssd_ = any_ssd;
             if (any_host_stage) {
                 const uint64_t up_st = max_exp_up_stride;

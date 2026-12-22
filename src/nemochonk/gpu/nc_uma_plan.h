@@ -151,4 +151,19 @@ inline uint64_t apply_host_ram_caps(uint64_t ram_budget, int64_t user_ram_gb,
     return std::min(ram_budget, commit_limit_bytes);
 }
 
+// Dedicated Linux inference workers can reclaim memory from other processes.
+// The caller has already assigned whole experts to VRAM and deducted host KV
+// from the automatic budget. The remaining demand includes the MTP layer.
+inline bool plan_resident_experts(uint64_t & budget, uint64_t offload_bytes, uint64_t kv_bytes,
+                                  uint64_t ram_total, int64_t user_ram_gb, int ram_pct,
+                                  bool mmap_experts, bool unpinned) {
+    if (user_ram_gb >= 0 || ram_pct >= 0 || mmap_experts || !unpinned ||
+        ram_total == 0 || ram_total == ~uint64_t{0} || kv_bytes > ram_total ||
+        offload_bytes > ram_total - kv_bytes) {
+        return false;
+    }
+    budget = std::max(budget, offload_bytes);
+    return true;
+}
+
 }  // namespace nc
