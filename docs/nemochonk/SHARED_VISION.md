@@ -1,0 +1,13 @@
+# Shared Nano vision (Linux, experimental)
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+The optional host uses its existing projector and device. A single gate serializes all local GENI and forwarded image work, while text generation may proceed on the same GPU. One background listener handles remote requests. The text model, sampler, MTP, token separator vectors and prefix cache remain private to each text engine.
+
+* Host: add `--vision-listen /absolute/private/vision.sock` to a GPU `--serve --mmproj ...` start. Use a fresh mode-0700 directory per invocation. Shared mode refuses CPU fallback. The cache matches full RGB bytes and geometry, includes RGB in its 512 MiB accounting and holds at most 64 entries. It is in RAM for the lifetime of this host. For measurement `--vision-no-cache` disables the shared cache. Per-session picture reuse is unchanged.
+* Peer: start with `--serve --vision-peer /absolute/private/forward.sock` and omit `--mmproj`. Use an authenticated private Unix-to-Unix forward (e.g. OpenSSH with StreamLocalBindMask=0177 and ExitOnForwardFailure=yes). Keep every socket out of shared directories. Never expose this raw protocol over TCP. A disconnect or invalid reply fails the image turn. There is no second attempt or implicit fallback. Plain text still works.
+* Only use within one trusted fleet and one approved profile. Verify both builds, tokenizer, text model and the host projector hashes in the launcher before connecting. The local socket authenticates a UID, not an individual agent or a model. Start a fresh session and socket if any artifact changes. This experiment does not add service discovery, launch a forward or change routing automatically. A production launcher must revoke the forward on loss of admission and account for host GPU capacity even for a remote-only request.
+
+Protocol NVS1 (one exchange per stream, little endian): four ASCII bytes NVS1, original width and height as uint32, then packed RGB8 pixels. The host applies the same resize and projection as local GENI. Reply: four ASCII bytes NVR1, uint32 columns, rows and embedding width, then row-major finite FP32 embeddings. The grid uses a 1540 pixel cap and a factor of 28; width is 3072. The receiving model inserts its own image separators and computes text positions. No path, image URL, text IDs, prompts or device pointers on this socket. Protocol incompatibility or unavailable GPU closes the connection.
+
+The benchmark runs one synthetic task. Its memory observations are not a qualification for arbitrary long sessions, concurrent large prefills or untrusted clients.

@@ -13,6 +13,8 @@
 #include "nc_steer.h"
 #include "nc_threads.h"
 #include "nc_vision.h"
+#include "nc_vision_wire.h"
+#include "nc_shared_vision.h"
 
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 #include "nc_cuda.h"
@@ -62,6 +64,9 @@ const char * const USAGE =
     "  --mtp FILE               a separate MTP drafter GGUF (mtp-*.gguf): beside or in place of the model's MTP\n"
     "  --mmproj FILE            the vision projector GGUF (mmproj-*.gguf): enables pictures (GENI / --mmi1)\n"
     "  --vision-threads N       CPU threads for the vision tower (default: --cpu-threads)\n"
+    "  --vision-listen PATH     serve Nano images on a private Unix socket (GPU, --serve --mmproj)\n"
+    "  --vision-peer PATH       request image rows via private Unix socket (--serve without --mmproj)\n"
+    "  --vision-no-cache        disable shared image cache for benchmarks (--vision-listen)\n"
     "  --vision-cpu             run the vision tower on CPU even with a GPU backend\n"
     "  --mmi1 FILE              MMI1 picture file for one-shot --ids/--tokens runs\n"
     "  --encode-image FILE      encode an MMI1 (or raw CHW with --chw WxH) image with --mmproj and exit\n"
@@ -109,6 +114,8 @@ struct args {
     std::string model, mtp, mmproj_path, mmi1_path, encode_image, dump_embd;
     int         vision_threads = 0;
     bool        vision_cpu = false;
+    bool        vision_no_cache = false;
+    std::string vision_listen, vision_peer;
     int32_t     chw_w = 0, chw_h = 0;
     std::string drafting = "auto";
     float       spec_min_p = 0.5f;
@@ -216,6 +223,13 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.mtp) || a.mtp.empty()) { return "--mtp needs a file (a separate MTP drafter GGUF)"; }
         } else if (f == "--mmproj") {
             if (!value(a.mmproj_path) || a.mmproj_path.empty()) { return "--mmproj needs a vision projector GGUF file"; }
+        } else if (f == "--vision-listen" || f == "--vision-peer") {
+            auto & path = f == "--vision-listen" ? a.vision_listen : a.vision_peer;
+            if (!path.empty() || !value(path) || path.empty() || path.front() != '/') {
+                return f + " needs one absolute Unix socket path";
+            }
+        } else if (f == "--vision-no-cache") {
+            a.vision_no_cache = true;
         } else if (f == "--vision-threads") {
             if (!value(v) || !to_int(v, 1, 4096, n)) { return "--vision-threads needs a number from 1 up"; }
             a.vision_threads = (int) n;
@@ -583,6 +597,14 @@ int run(int argc, char ** argv) {
         std::cout.flush();
         return n_bad == 0 ? 0 : 1;
     }
+    const bool host = !a.vision_listen.empty(), peer = !a.vision_peer.empty();
+    if (a.vision_no_cache && !host) { return fail("--vision-no-cache requires --vision-listen", 2); }
+    if (host || peer) {
+        if (host == peer || host == a.mmproj_path.empty() || !a.serve || a.info || a.ids_mode ||
+            !a.encode_image.empty() || !a.mmi1_path.empty() || a.vision_cpu) {
+            return fail("shared vision: use --serve with either --vision-listen plus --mmproj, or --vision-peer alone", 2);
+        }
+    }
     if (!a.encode_image.empty()) {
         if (a.mmproj_path.empty()) { return fail("--encode-image needs --mmproj <file.gguf>", 2); }
         std::shared_ptr<nc::mmproj> mp;
@@ -826,12 +848,24 @@ int run(int argc, char ** argv) {
     std::string                 vision_off;
     std::vector<float>          img_break_embd, img_end_embd;
     int                         vision_gpu = -1;
-    if (!a.mmproj_path.empty()) {
+    if (host || peer) {
+        if (hp.n_embd != 3072 || vf.tokens.size() <= 13 || vf.tokens[10] != "[IMG]" ||
+            vf.tokens[12] != "[IMG_BREAK]" || vf.tokens[13] != "[IMG_END]") {
+            return fail("shared vision: incompatible Nano tokenizer or embedding width", 1);
+        }
+    }
+    if (!a.mmproj_path.empty() || peer) {
         try {
             nc::mmproj_options vmo;
             vmo.n_embd_text = hp.n_embd;
-            vision_proj = nc::mmproj::load(a.mmproj_path, vmo);
-            const auto & vhp = vision_proj->hp();
+            if (!peer) { vision_proj = nc::mmproj::load(a.mmproj_path, vmo); }
+            const nc::mmproj_hparams defaults;
+            const auto & vhp = peer ? defaults : vision_proj->hp();
+            if (host && (vhp.patch_size != 14 || vhp.spatial_merge_size != 2 || vhp.image_size != 1540 ||
+                         vhp.n_out != 3072 || vhp.n_layer != 30 || vhp.image_token_id != 10 ||
+                         vhp.image_break_id != 12 || vhp.image_end_id != 13)) {
+                throw nc::error("incompatible shared Nano projector");
+            }
             const nc::gguf_tensor & te = *m->token_embd;
             const uint64_t te_rb = nc::row_bytes(te.type, hp.n_embd);
             if (vhp.image_break_id >= 0 && (uint32_t) vhp.image_break_id < hp.n_vocab) {
@@ -847,10 +881,13 @@ int run(int argc, char ** argv) {
             const bool want_vgpu = (a.backend != "cpu") && !a.vision_cpu &&
                                    (std::getenv("MAYA_NC_VISION_CPU") == nullptr ||
                                     std::string(std::getenv("MAYA_NC_VISION_CPU")) != "1");
-            if (want_vgpu) { vision_gpu = a.gpus.empty() ? 0 : a.gpus[0]; }
-            say("maya-nemochonk: vision mmproj " + a.mmproj_path + ": " + vision_proj->describe() +
-                (vision_gpu >= 0 ? (" (on-demand GPU " + std::to_string(vision_gpu) + ", 0 MiB resident)") : " (CPU)"));
+            if (!peer) {
+                if (want_vgpu) { vision_gpu = a.gpus.empty() ? 0 : a.gpus[0]; }
+                say("maya-nemochonk: vision mmproj " + a.mmproj_path + ": " + vision_proj->describe() +
+                    (vision_gpu >= 0 ? (" (on-demand GPU " + std::to_string(vision_gpu) + ", 0 MiB resident)") : " (CPU)"));
+            }
         } catch (const std::exception & e) {
+            if (host || peer) { return fail(e.what(), 1); }
             vision_off = e.what();
             say("maya-nemochonk: WARNING - --mmproj could not be loaded (pictures off): " + vision_off);
         }
@@ -1131,8 +1168,10 @@ int run(int argc, char ** argv) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }
     }
     if (a.parallel > 1) { so.parallel = a.parallel; }
-    if (vision_proj) {
-        const auto & vhp    = vision_proj->hp();
+    if (vision_proj || peer) {
+        const nc::mmproj_hparams defaults;
+        const auto & vhp    = peer ? defaults : vision_proj->hp();
+        so.vision_peer      = a.vision_peer;
         so.vision_proj      = vision_proj;
         so.vision_patch     = (int32_t) vhp.patch_size;
         so.vision_merge     = (int32_t) vhp.spatial_merge_size;
@@ -1157,6 +1196,15 @@ int run(int argc, char ** argv) {
                  (long long) file_mib, be->state_io() ? 1 : 0));
     }
     try {
+        std::unique_ptr<nc::vision_listener> listener;
+        if (host) {
+            so.vision_host = std::make_shared<nc::shared_vision>(*vision_proj, so.vision_threads, vision_gpu,
+                                                                 !a.vision_no_cache);
+            listener.reset(new nc::vision_listener(a.vision_listen,
+                [tower = so.vision_host](const nc::rgb_image & pic, const nc::vision_hooks * hooks) {
+                    return tower->encode(pic, hooks);
+                }));
+        }
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);
         const int rc = s.run();
         if (rc != 0) {

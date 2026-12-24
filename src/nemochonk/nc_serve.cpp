@@ -4,6 +4,8 @@
 // the rest; the worker answers the queue in order and is the only writer of the protocol stream.
 
 #include "nc_serve.h"
+#include "nc_shared_vision.h"
+#include "nc_vision_wire.h"
 
 #include "nc_convo.h"
 #include "nc_mmproj.h"
@@ -956,9 +958,11 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1 slot=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
-                         (unsigned long long) bi.experts_ram, opt.vision_proj ? "nemochonk" : "none",
+                         (unsigned long long) bi.experts_ram, opt.has_vision() ? "nemochonk" : "none",
                          spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
-    if (opt.vision_proj) {
+    if (opt.has_vision()) {
+        if (opt.vision_host) { l += " vision_service=host"; }
+        if (!opt.vision_peer.empty()) { l += " vision_service=peer"; }
         l += strf(" vision_patch=%d vision_merge=%d vision_max_size=%d", opt.vision_patch,
                   opt.vision_merge, opt.vision_max_size);
         if (opt.image_token >= 0) {
@@ -1698,8 +1702,8 @@ struct serve_session::impl {
                 emit(strf("PP 0 %lld %s 0.0 0\n", (long long) prompt_n, num(ms, 1).c_str()));
             }
         };
-        const image_size tgt = vision_target_size(pic.width, pic.height, (int32_t) opt.vision_proj->hp().factor(),
-                                                  (int32_t) opt.vision_proj->hp().image_size);
+        const image_size tgt = vision_target_size(pic.width, pic.height, opt.vision_patch * opt.vision_merge,
+                                                  opt.vision_max_size);
         emit(strf("NOTE the vision tower reads a picture of %d x %d pixels (%d x %d after the resize) at position "
                   "%d (picture %zu/%zu)\n", pic.width, pic.height, tgt.width, tgt.height, (int) p0,
                   pic_idx + 1, pic_total));
@@ -1720,7 +1724,16 @@ struct serve_session::impl {
                 emit_vis_pp();
             }
         };
-        std::shared_ptr<vision_output> out(new vision_output(tower().encode(pic, p0, &hooks)));
+        auto out = std::make_shared<vision_output>();
+        if (!opt.vision_peer.empty() || opt.vision_host) {
+            *out = opt.vision_host ? opt.vision_host->encode(pic, &hooks)
+                                   : vision_request(opt.vision_peer, pic, &hooks);
+            out->width = tgt.width;
+            out->height = tgt.height;
+            vision_place(*out, p0);
+        } else {
+            *out = tower().encode(pic, p0, &hooks);
+        }
         const double                   ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         if (out->n_rows() <= 0 || (int64_t) out->embd.size() != out->n_rows() * out->n_embd ||
             (int64_t) out->pos.size() != out->n_rows() * 4) {
@@ -1768,7 +1781,7 @@ struct serve_session::impl {
             plan.pieces.push_back(prompt_plan::piece{0, plan.n, r.ids.data(), nullptr, nullptr});
             return "";
         }
-        if (!opt.vision_proj) {
+        if (!opt.has_vision()) {
             return "GENI: this engine reads no pictures (" +
                    (opt.vision_off.empty() ? std::string("it was started without --mmproj, so it has no vision tower")
                                            : "--mmproj could not be used: " + opt.vision_off) +
