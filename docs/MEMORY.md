@@ -67,6 +67,20 @@ stays on the SSD, is read page by page and never counts toward memory. About 110
 Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its experts fit in about 108 GB of VRAM.
 ⁵ Ling-3.2-air on AMD: Linux, RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (Radeon RX 6700 XT / 6800 / 6900 / 7000 / 9060 XT / 9070, Ryzen AI Max; RX 9060 XT not validated yet); on Windows it runs on NVIDIA only.
 
+### Mistral 5 Nano: resident experts on managed Linux workers
+
+This fork supports `MAYA_NC_RESIDENT_EXPERTS=1` for NemoChonk on a single discrete CUDA GPU
+with unpinned CPU MoE. Leave it unset for the standard automatic budget. Use it only on supervised
+workers with swap disabled for inference, enough physical RAM for the full job and reclaimable
+background memory. Reclaim can stall applications or trigger an OOM kill.
+
+After assigning whole experts to VRAM, the planner raises the automatic RAM budget only as needed
+for the remaining main and MTP experts. It accounts for the host KV cache separately. Explicit
+`--ram-gb`, `MAYA_NC_GPU_EXPERTS_RAM` and forced mmap expert placement conflict with this mode.
+If allocation still leaves any expert in the SSD tier, startup fails. Keep the external checks for
+actual placement, swap, KV layout and generation headroom enabled. The flag does not lock pages
+or change the GPU budget. Other backends retain their existing policy.
+
 ### Ling-3.2-air
 
 - **RAM:** about 39 / 48 / 60 GB for Maya-S / M / L, whatever the GPU: the setup counts every expert in RAM as well,

@@ -596,7 +596,9 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
 
     void * shared_ptr   = nullptr;
     size_t shared_bytes = 0u;
-    (void) vision_get_shared_scratch(gpu_device, shared_ptr, shared_bytes);
+    // An external vision request can arrive while a text stream owns the backend slab.
+    const bool shared_tower = hooks && hooks->shared_gpu;
+    if (!shared_tower) { (void) vision_get_shared_scratch(gpu_device, shared_ptr, shared_bytes); }
 
     // Decide GPU vs CPU up front from free VRAM (accounting for borrowed shared scratch).
     {
@@ -625,9 +627,13 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
             overflow_bytes += sz;
         }
         if (overflow_bytes > 0u) {
-            const size_t headroom = (size_t) 32u << 20;
+            const size_t headroom = (size_t) (shared_tower ? 144u : 32u) << 20;
             size_t free_b = 0, total_b = 0;
             const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
+            if (shared_tower && (me != cudaSuccess || total_b == 0)) {
+                err = "shared vision cannot verify free VRAM";
+                return false;
+            }
             if (me == cudaSuccess && total_b > 0 && free_b < overflow_bytes + headroom) {
                 (void) cudaGetLastError();
                 err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +

@@ -467,6 +467,20 @@ std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
     return vision_parse_mmi1(buf.data(), buf.size());
 }
 
+void vision_place(vision_output & out, int32_t p0) {
+    const int64_t nr = out.n_rows();
+    if (p0 < 0 || out.nx <= 0 || out.ny <= 0 || out.n_span_tokens() > INT32_MAX - p0) {
+        throw error("vision: invalid grid or text position");
+    }
+    out.n_pos = (int32_t) out.n_span_tokens();
+    out.pos.resize((size_t) nr * 4u);
+    for (int32_t i = 0; i < nr; ++i) {
+        int32_t * pos = out.pos.data() + (size_t) i * 4u;
+        pos[0] = pos[1] = pos[2] = p0 + i;
+        pos[3] = 0;
+    }
+}
+
 struct vision_tower::impl {
     const mmproj & mp;
     vision_options opt;
@@ -504,16 +518,8 @@ struct vision_tower::impl {
         out.nx     = width / factor;
         out.ny     = height / factor;
         out.n_embd = (int32_t) hp.n_out;
-        out.n_pos  = out.ny * (out.nx + 1);
-        out.embd   = std::move(embd);
-        const int64_t nr = out.n_rows();
-        out.pos.resize((size_t) nr * 4u);
-        for (int64_t i = 0; i < nr; ++i) {
-            out.pos[(size_t) (4 * i + 0)] = p0 + (int32_t) i;
-            out.pos[(size_t) (4 * i + 1)] = p0 + (int32_t) i;
-            out.pos[(size_t) (4 * i + 2)] = p0 + (int32_t) i;
-            out.pos[(size_t) (4 * i + 3)] = 0;
-        }
+        out.embd = std::move(embd);
+        vision_place(out, p0);
         return out;
     }
 
@@ -864,8 +870,10 @@ vision_output vision_tower::encode_chw(const float * chw, int32_t width, int32_t
         if (cancelled) {
             throw vision_cancelled();
         }
+        if (p_->opt.require_gpu) { throw error("shared vision GPU: " + err); }
         std::fprintf(stderr, "maya-nemochonk: vision GPU path fell back to CPU (%s)\n", err.c_str());
     }
+    if (p_->opt.require_gpu) { throw error("shared vision requires GPU encoding"); }
     return encode_chw_cpu(chw, width, height, p0, hooks);
 }
 

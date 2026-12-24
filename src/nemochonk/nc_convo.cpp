@@ -718,14 +718,17 @@ struct convo::impl {
             }
             try {
                 take_back(c);
-                if (partial) {  // (only its start is used: it stays for its own next turn)
-                    kept_b += c.bytes();
-                    kept.push_back(std::move(c));
-                }
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
             r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
+            // The shared pool retains partial histories upstream. A sole RAM-only slot can
+            // borrow the same root; use the actual restored reach and preserve its LRU age.
+            if (!live.empty() && (partial || (o.keep_branches && !c.pinned && o.keep_max > 0 &&
+                                             (int64_t) c.hist.size() - r_live >= o.keep_min))) {
+                kept_b += c.bytes();
+                kept.push_back(std::move(c));
+            }
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;

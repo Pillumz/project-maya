@@ -7,6 +7,7 @@
 #include "nc_convo.h"
 #include "nc_threads.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,7 @@ struct mock_backend final : nc::backend {
     nc::backend_info info_{};
     int32_t          next_seq_ = 1;
     int32_t          next_rp_  = 1;
+    bool             reject_read = false;
     std::map<int32_t, int64_t> seqs_;
     std::map<int32_t, int64_t> rps_;
 
@@ -90,7 +92,7 @@ struct mock_backend final : nc::backend {
         std::memcpy(out.data(), &len, sizeof(int64_t));
     }
     void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
-        if (n != sizeof(int64_t)) { throw nc::error("bad mock seq state"); }
+        if (reject_read || n != sizeof(int64_t)) { throw nc::error("bad mock seq state"); }
         int64_t len = 0;
         std::memcpy(&len, data, sizeof(int64_t));
         seqs_[seq] = len;
@@ -234,29 +236,105 @@ void test_convo_picture_prefix_reuse() {
     check(r6 == 22, "Turn 6 mid-prompt cancel before pic preserves clean prefix reuse (22)");
 }
 
+int64_t run_turn(nc::convo & cv, mock_backend & be, const std::vector<int32_t> & ids,
+                 const std::vector<nc::picture_mark> & pics, bool cold = false, int64_t shared = -1) {
+    nc::convo_marks mk;
+    mk.shared = shared;
+    nc::append_options ao{};
+    const int64_t used = cv.prepare(ids, mk, ao.snap_at, cold, pics);
+    nc::seq_input in{(int64_t) ids.size() - used, ids.data() + used, nullptr};
+    const auto ar = be.append(cv.seq(), in, ao);
+    cv.read(ids, used, ar.n_done, ar.snaps);
+    return used;
+}
+
+void test_convo_borrowed_prefix() {
+    // The first lane owns a shared root. After reusing it, the second lane's eight newer
+    // checkpoints displace that root. The third lane can reach it only via parked lane A.
+    nc::convo_options opt;
+    opt.keep_max = 3;
+    std::vector<std::vector<int32_t>> lanes;
+    for (int i = 0; i < 4; ++i) {
+        lanes.emplace_back(100009, 100 + i);
+        std::fill_n(lanes.back().begin(), 13, 1);
+    }
+    const auto turn = [&](nc::convo & cv, mock_backend & be, int lane) {
+        return run_turn(cv, be, lanes[lane], {}, false, 13);
+    };
+    for (bool retain : {false, true}) {
+        mock_backend be;
+        be.info_.n_ctx = 262144;
+        opt.keep_branches = retain;
+        nc::convo cv(be, opt, [](const std::string &) {});
+        for (int i = 0; i < 4; ++i) {
+            const int64_t used = turn(cv, be, i);
+            check(used == (i == 0 || (!retain && i == 3) ? 0 : 13), "shared root only on first read");
+            check(turn(cv, be, i) == 100008, "immediate repeat reads one");
+        }
+        if (!retain) {
+            check(turn(cv, be, 0) == 13, "default mode consumes parked A for C's shared root");
+            continue;
+        }
+        for (int i = 0; i < 8; ++i) {
+            check(turn(cv, be, i % 4) == 100008, "four parked lanes return with one input to read");
+            check(cv.kept() == 3, "three other lanes remain parked");
+        }
+    }
+    // Borrowing from A twice must not promote it over B when count or byte pressure evicts A.
+    opt.keep_branches = true;
+    for (bool byte_limit : {false, true}) {
+        mock_backend be;
+        be.info_.n_ctx = 262144;
+        opt.keep_max = byte_limit ? 3 : 2;
+        opt.keep_bytes = byte_limit ? 801000 : UINT64_MAX;
+        nc::convo cv(be, opt, [](const std::string &) {});
+        for (int i = 0; i < 4; ++i) { turn(cv, be, i); }
+        check(cv.kept() == 2 && cv.kept_bytes() <= opt.keep_bytes, "borrow respects count and byte limits");
+        check(turn(cv, be, 1) == 100008, "borrowing a shared root does not refresh LRU age");
+    }
+}
+
+void test_convo_borrowed_picture() {
+    nc::convo_options opt;
+    opt.keep_max = 3;
+    opt.keep_branches = true;
+    const std::vector<int32_t> a(1200, 1), b(1200, 2);
+    const std::vector<nc::picture_mark> red{{100, 0x1111, 8}}, blue{{100, 0x2222, 8}};
+    {
+        mock_backend be;
+        nc::convo cv(be, opt, [](const std::string &) {});
+        run_turn(cv, be, a, red);
+        run_turn(cv, be, b, {});
+        check(run_turn(cv, be, a, blue) == 100, "changed parked picture stops at its boundary");
+        check(run_turn(cv, be, a, red) == 1199, "original parked picture retained with its digest");
+        for (int i = 0; i < 1100; ++i) {
+            ++be.seqs_[cv.seq()];
+            cv.written(3);
+        }
+        auto continuation = cv.live();
+        continuation.push_back(4);
+        run_turn(cv, be, b, {});
+        check(run_turn(cv, be, continuation, red) == 2300, "full continuation after long generation");
+        check(cv.kept() == 2, "full continuation does not duplicate the parked state");
+    }
+    for (bool reject : {false, true}) {
+        mock_backend be;
+        nc::convo cv(be, opt, [](const std::string &) {});
+        run_turn(cv, be, a, red);
+        if (!reject) { cv.keep(); }
+        run_turn(cv, be, b, {});
+        be.reject_read = reject;
+        check(run_turn(cv, be, a, blue) == (reject ? 0 : 100), "failed read restarts; pin restores once");
+        check(cv.kept() == 1, "do not reinsert refused or one-shot pinned histories");
+    }
+}
+
 void test_convo_picture_boundary_points() {
     nc::convo_options opt;
     opt.points_max   = 8;
     opt.points_bytes = 1024 * 1024;
     opt.every        = 0;  // (no periodic points: only picture boundaries can serve the reuse)
     opt.keep_max     = 0;
-
-    auto run_turn = [](nc::convo & cv, mock_backend & be, const std::vector<int32_t> & ids,
-                       const std::vector<nc::picture_mark> & pics, bool cold = false) -> int64_t {
-        std::vector<int64_t> snaps;
-        const int64_t reused = cv.prepare(ids, nc::convo_marks(), snaps, cold, pics);
-        const int64_t rem    = (int64_t) ids.size() - reused;
-        if (rem > 0) {
-            nc::seq_input in{rem, ids.data() + reused, nullptr};
-            nc::append_options ao{};
-            for (int64_t sp : snaps) {
-                if (sp > reused && sp <= (int64_t) ids.size()) { ao.snap_at.push_back(sp); }
-            }
-            const nc::append_result ar = be.append(cv.seq(), in, ao);
-            cv.read(ids, reused, ar.n_done, ar.snaps);
-        }
-        return reused;
-    };
 
     const std::vector<int32_t> text{1, 2, 3, 4, 5, 6};
     std::vector<int32_t> extended = text;
@@ -290,6 +368,8 @@ int main() {
     test_picture_reuse_cap();
     test_convo_picture_prefix_reuse();
     test_convo_picture_boundary_points();
+    test_convo_borrowed_prefix();
+    test_convo_borrowed_picture();
     if (g_fail != 0) {
         std::cerr << g_fail << " check(s) FAILED\n";
         return 1;
