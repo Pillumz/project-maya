@@ -569,17 +569,26 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     });
     const int half = hd / 2;
 
-    // Decide GPU vs CPU up front from free VRAM (including the final adapter outputs d_mid/d_out)
+    // On one stream, patch conversion finishes before the first attention block,
+    // and the adapter starts after the last one. K/V can own both pairs of
+    // temporary buffers. Size each for the largest phase, including models with
+    // different patch, merge and output dimensions. Only the arena owns storage.
+    const size_t kv_elems = std::max<size_t>({
+        (size_t) 3u * (size_t) height * (size_t) width,
+        (size_t) N * (size_t) patch_in,
+        (size_t) N * (size_t) D,
+        (size_t) N_m * (size_t) n_out,
+    });
+
+    // Decide GPU vs CPU up front from free VRAM
     // so tight-VRAM cards fall back cleanly before touching GPU allocations.
     {
         const size_t f32_elems =
-            (size_t) 3u * (size_t) height * (size_t) width +
-            (size_t) N * (size_t) patch_in +
-            (size_t) 6u * (size_t) N * (size_t) D +
+            (size_t) 2u * kv_elems +
+            (size_t) 4u * (size_t) N * (size_t) D +
             (size_t) 2u * (size_t) ffn_chunk * (size_t) F +
             (size_t) 2u * (size_t) N * (size_t) half +
-            (size_t) D + (size_t) n_out +
-            (size_t) 2u * (size_t) N_m * (size_t) n_out;
+            (size_t) D + (size_t) n_out;
         const size_t need_bytes = f32_elems * sizeof(float) + max_w_elems * sizeof(uint16_t);
         // For the shared tower, keep 128 MiB physically free plus 16 MiB allocation rounding.
         const bool shared = hooks && hooks->shared_gpu;
@@ -610,8 +619,6 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     }
     cudaStream_t st = arena.stream;
 
-    float *    d_chw       = nullptr;
-    float *    d_patches   = nullptr;
     float *    d_x         = nullptr;
     float *    d_h         = nullptr;
     float *    d_q         = nullptr;
@@ -624,17 +631,13 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     float *    d_sin       = nullptr;
     float *    d_norm_w    = nullptr;
     float *    d_bias_w    = nullptr;
-    float *    d_mid       = nullptr;
-    float *    d_out       = nullptr;
     uint16_t * d_w_buf     = nullptr;
 
-    if (!arena.alloc(d_chw, (size_t) 3u * (size_t) height * (size_t) width, err) ||
-        !arena.alloc(d_patches, (size_t) N * (size_t) patch_in, err) ||
-        !arena.alloc(d_x, (size_t) N * (size_t) D, err) ||
+    if (!arena.alloc(d_x, (size_t) N * (size_t) D, err) ||
         !arena.alloc(d_h, (size_t) N * (size_t) D, err) ||
         !arena.alloc(d_q, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_k, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_v, (size_t) N * (size_t) D, err) ||
+        !arena.alloc(d_k, kv_elems, err) ||
+        !arena.alloc(d_v, kv_elems, err) ||
         !arena.alloc(d_attn_out, (size_t) N * (size_t) D, err) ||
         !arena.alloc(d_ffn_gate, (size_t) ffn_chunk * (size_t) F, err) ||
         !arena.alloc(d_ffn_up, (size_t) ffn_chunk * (size_t) F, err) ||
@@ -642,12 +645,12 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         !arena.alloc(d_sin, (size_t) N * (size_t) half, err) ||
         !arena.alloc(d_norm_w, (size_t) D, err) ||
         !arena.alloc(d_bias_w, (size_t) n_out, err) ||
-        !arena.alloc(d_mid, (size_t) N_m * (size_t) n_out, err) ||
-        !arena.alloc(d_out, (size_t) N_m * (size_t) n_out, err) ||
         !arena.alloc(d_w_buf, max_w_elems, err)) {
         return false;
     }
 
+    float * const d_chw = d_k;
+    float * const d_patches = d_v;
     // Upload CHW image and precompute 2D RoPE cos/sin on host (double precision -> float, zero FP64 on GPU)
     arena.launched = true;
     ce = cudaMemcpyAsync(d_chw, chw, (size_t) 3u * (size_t) height * (size_t) width * sizeof(float),
@@ -779,7 +782,9 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         d_adapter_in = d_h;
     }
 
-    // 5. Vision-language adapter: w_in -> GELU -> w_out (d_mid/d_out already allocated up front)
+    // 5. Vision-language adapter: w_in -> GELU -> w_out. d_adapter_in is d_x or d_h.
+    float * const d_mid = d_k;
+    float * const d_out = d_v;
     if (!do_gemm(*w.adapter_w_in, d_adapter_in, D, d_mid, n_out, n_out, D, N_m)) { return false; }
     const float * b_in_ptr = nullptr;
     if (w.adapter_b_in) {
