@@ -581,9 +581,15 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
             (size_t) D + (size_t) n_out +
             (size_t) 2u * (size_t) N_m * (size_t) n_out;
         const size_t need_bytes = f32_elems * sizeof(float) + max_w_elems * sizeof(uint16_t);
-        const size_t headroom   = (size_t) 32u << 20;
+        // For the shared tower, keep 128 MiB physically free plus 16 MiB allocation rounding.
+        const bool shared = hooks && hooks->shared_gpu;
+        const size_t headroom = (size_t) (shared ? 144u : 32u) << 20;
         size_t free_b = 0, total_b = 0;
         const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
+        if (shared && (me != cudaSuccess || total_b == 0)) {
+            err = "shared vision cannot verify free VRAM";
+            return false;
+        }
         if (me == cudaSuccess && total_b > 0 && free_b < need_bytes + headroom) {
             (void) cudaGetLastError();
             err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +

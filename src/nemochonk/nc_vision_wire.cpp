@@ -115,7 +115,10 @@ void wait_fd(int fd, short events, wire_time deadline, const wire_cancel_fn & ca
         if (pfd.revents & events) { return; }
         // A read-side HUP still lets recv return the final EOF/error.  A
         // write-side HUP is already a failed request.
-        if ((pfd.revents & POLLHUP) && (events & POLLIN)) { return; }
+        if (pfd.revents & POLLHUP) {
+            if (events & POLLIN) { return; }
+            wire_fail("peer disconnected");
+        }
     }
 }
 
@@ -333,15 +336,7 @@ vision_output receive_output(int fd, const rgb_image & image, wire_time deadline
         std::memcpy(&out.embd[i], &bits, sizeof(bits));
         if (!std::isfinite(out.embd[i])) { wire_fail("reply contains a non-finite embedding"); }
     }
-    const int64_t rows = out.n_rows();
-    out.pos.resize(static_cast<size_t>(rows) * 4);
-    for (int64_t row = 0; row < rows; ++row) {
-        const int32_t p = static_cast<int32_t>(row);
-        out.pos[static_cast<size_t>(row * 4 + 0)] = p;
-        out.pos[static_cast<size_t>(row * 4 + 1)] = p;
-        out.pos[static_cast<size_t>(row * 4 + 2)] = p;
-        out.pos[static_cast<size_t>(row * 4 + 3)] = 0;
-    }
+    vision_place(out, 0);
     return out;
 }
 
@@ -353,7 +348,11 @@ vision_output wire_request_impl(const std::string & path, const rgb_image & imag
     sockaddr_un addr = wire_address(path);
     const int r = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
     const wire_time deadline = wire_clock::now() + kWireDeadline;
-    wire_cancel_fn cancel = [hooks] { check_client_cancel(hooks); return false; };
+    wire_cancel_fn cancel = [hooks] {
+        check_client_cancel(hooks);
+        if (hooks && hooks->progress) { hooks->progress(0, 30, "waiting for peer"); }
+        return false;
+    };
     if (r != 0) {
         if (errno != EINPROGRESS && errno != EINTR) { wire_fail("AF_UNIX connect failed"); }
         wait_fd(fd, POLLOUT, deadline, cancel);

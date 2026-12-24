@@ -87,6 +87,7 @@ namespace nc {
 // (never all digits, 2).
 const char * engine_version();
 
+class shared_vision;
 class mmproj;  // nc_mmproj.h: the vision projector (serve_options::vision_proj)
 
 struct serve_options {
@@ -146,6 +147,9 @@ struct serve_options {
     // request's MMI1 file, its rows are placed at the image tokens' positions, and the text after it goes on at the
     // position the picture moved to (mtmd's M-RoPE rule, nc_vision.h).
     std::shared_ptr<const mmproj> vision_proj;
+    std::shared_ptr<shared_vision> vision_host;
+    std::string vision_peer;
+    bool has_vision() const { return vision_proj || !vision_peer.empty(); }
     int32_t vision_patch      = 14;   // INFO vision_patch
     int32_t vision_merge      = 2;    // INFO vision_merge
     int32_t vision_max_size   = 1540; // INFO vision_max_size

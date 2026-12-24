@@ -57,12 +57,14 @@ inline int32_t vision_text_advance(int32_t nx, int32_t ny) { return ny * (nx + 1
 struct vision_options {
     int n_threads  = 0;   // CPU threads (0 = physical cores)
     int gpu_device = -1;  // >= 0: run vision tower on demand on this GPU (zero persistent VRAM), fallback to CPU
+    bool require_gpu = false; // shared service: never stall the queue with an implicit CPU retry
 };
 
 // Optional cancellation and layer-progress callbacks for vision encoding (used by nc_serve).
 struct vision_hooks {
     std::function<bool()>                                           cancel;
     std::function<void(int32_t layer_done, int32_t n_layers, const char * device)> progress;
+    bool shared_gpu = false; // enforce fleet reserve on top of temporary CUDA allocations
 };
 
 struct vision_cancelled : std::runtime_error {
@@ -83,6 +85,9 @@ struct vision_output {
     int64_t n_rows() const { return (int64_t) nx * (int64_t) ny; }
     int64_t n_span_tokens() const { return (int64_t) ny * ((int64_t) nx + 1); }
 };
+
+// Finish a projected grid with the text positions of this request. No text metadata on the wire.
+void vision_place(vision_output & out, int32_t p0);
 
 class vision_tower {
   public:
