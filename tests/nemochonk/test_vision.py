@@ -218,10 +218,11 @@ def run_serve_geni(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backen
 
 def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backend: str,
                          turns: list[tuple[str, list[int], pathlib.Path | None, str]],
-                         extra_env: dict[str, str] | None = None) -> list[tuple[list[int], int, str]]:
+                         extra_env: dict[str, str] | None = None, *, parallel: int = 1,
+                         reads: list[int] | None = None) -> list[tuple[list[int], int, str]]:
     cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", backend,
            "--kv", "f32", "--max-context", "256", "--drafting", "off", "--spec-min-p", "0",
-           "--prompt-cache", "16"]
+           "--prompt-cache", "16", "--parallel", str(parallel)]
     if backend in ("cuda", "hip", "sycl"):
         cmd += ["--gpus", "0"]
     env = dict(os.environ)
@@ -237,7 +238,10 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
         if line.startswith("READY "):
             break
     results: list[tuple[list[int], int, str]] = []
-    for kind, prompt_ids, mmi1, flags in turns:
+    for rid, (kind, prompt_ids, mmi1, flags) in enumerate(turns, 1):
+        count = 0
+        if parallel > 1:
+            flags = f"rid={rid} slot=0 {flags}"
         ids_s = ",".join(str(x) for x in prompt_ids)
         if kind == "GENI":
             assert mmi1 is not None
@@ -253,15 +257,21 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
             if not line:
                 err = p.stderr.read() if p.stderr else ""
                 raise RuntimeError(f"engine exited before DONE: {err}")
-            if line.startswith("T "):
-                toks.append(int(line.split()[1]))
+            if line.startswith("NOTE the vision tower reads"):
+                count += 1
+            elif line.startswith("T "):
+                toks.append(int(line.split()[1 + (parallel > 1)]))
             elif line.startswith("ERR ") or line.startswith("REFUSED "):
                 raise RuntimeError(f"engine error: {line.strip()}")
             elif line.startswith("DONE "):
                 f = line.split()
+                if parallel > 1:
+                    assert int(f.pop(1)) == rid
                 finish = f[5]
                 reused = int(f[8])
                 break
+        if reads is not None:
+            reads.append(count)
         results.append((toks, reused, finish))
     p.stdin.write("QUIT\n")
     p.stdin.flush()
@@ -472,6 +482,28 @@ def main() -> int:
             assert warm_res[5][0] == cold_res[4][0], (be, "text-only parity", warm_res[5][0], cold_res[4][0])
             print(f"[{be}] picture prefix reuse PASS (reused: add2={warm_res[1][1]}, add3={warm_res[2][1]}, "
                   f"replace={warm_res[3][1]}, text={warm_res[5][1]})")
+
+            # Exceed the row cache's entry limit without allocating hundreds of MiB.
+            # The first picture is evicted before the next turn, but still lives in KV.
+            many = [(2 + 2*i, np.full((8, 8, 3), i, dtype=np.uint8)) for i in range(66)]
+            ids = [1, 3] + [10, 13] * len(many) + [5, 6, 4]
+            changed = many[:-1] + [(many[-1][0], np.full((8, 8, 3), 240, dtype=np.uint8))]
+            a_path, b_path = d / "many.mmi1", d / "changed.mmi1"
+            write_mmi1(a_path, many)
+            write_mmi1(b_path, changed)
+            for parallel in (1, 2):
+                reads: list[int] = []
+                results = run_serve_geni_multi(a.engine, gguf, mmproj, be, [
+                    ("GENI", ids, a_path, ""),
+                    ("GENI", ids, a_path, ""),
+                    ("GENI", ids, b_path, ""),
+                    ("GENI", ids, b_path, "cold=1"),
+                ], parallel=parallel, reads=reads)
+                assert reads[:3] == [len(many), 0, 1], (be, parallel, reads, results)
+                assert reads[3] > 0 and results[3][1] == 0
+                assert results[1][1] >= many[-1][0] + 2 and results[0][0] == results[1][0]
+                assert results[2][1] <= many[-1][0] and results[2][0] == results[3][0]
+                print(f"[{be}] parallel={parallel} row cache eviction PASS: {reads}")
 
             # 6. Issue #1915 Part A: STOP cancel during vision + MAYA_NC_VISION_CPU=1 fallback parity
             test_stop_during_vision(a.engine, gguf, mmproj, be, p_base, m_p1)
