@@ -3694,6 +3694,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.ablate_model_name = None                # optional Chat response ID for the projected variant
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
@@ -7139,8 +7140,12 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     an empty delta and a `strata_mcp` field, which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
+    model = svc.model
+    if svc.ablate_model_name and req.get("ablate", svc.sampling_defaults.get("ablate")) is True:
+        model = svc.ablate_model_name
+
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
     yield chunk({"role": "assistant", "content": ""})
@@ -9802,6 +9807,7 @@ def main() -> int:
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if cfg:   # (refusal ablation's reason when the model cannot have it: Qwen, the Mac engine - "not available")
         svc.ablate_why = models.ablate_choice(cfg).get("why") or ""
+        svc.ablate_model_name = cfg.get("ablate_model_name")
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
         print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)

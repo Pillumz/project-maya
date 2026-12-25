@@ -869,6 +869,12 @@ class RequestChecks(unittest.TestCase):
         svc.engine.info = {**svc.engine.info, "ablate": 1}
         svc.check_request({"ablate": True})
         self.assertEqual(svc.ablate_state(), {"available": True, "default": False, "why": ""})
+        from serve.server import openai_chunks
+        svc.ablate_model_name = "alternate"
+        for req, name in [({}, svc.model), ({"ablate": True}, "alternate"), ({"ablate": False}, svc.model)]:
+            chunks = openai_chunks(svc, req, [], False, [], 1, threading.Event())
+            self.assertEqual(next(chunks)["model"], name)
+            chunks.close()
         self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0, "ablate": True}).split())
         self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0.7, "ablate": True}).split())
         for s in ({"temperature": 0}, {"temperature": 0, "ablate": False}, {"temperature": 0.7, "ablate": False}):

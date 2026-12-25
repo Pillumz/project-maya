@@ -47,6 +47,7 @@ struct convo_options {
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)
     bool     keep_branches = false;       // one live slot, RAM-only: preserve the unused branch
+    bool     one_slot      = false;       // steering-keyed RAM parking is enabled only for --parallel 1
     int      keep_points   = 0;           // restore points one set aside takes along (0: all of them)
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
@@ -163,9 +164,9 @@ class convo {
     // PAUSE keep: the live conversation is pinned until a prompt continues it or takes it back.
     void keep();
     // The steering setting (nc_backend.h: the control vector, the refusal direction) this conversation is read with;
-    // 0 = none. A prompt with another setting starts over: the live sequence and its points are dropped and the
-    // conversations set aside are given up, since their state is only valid with the setting they were read with. A
-    // steered conversation is never set aside, kept for a next turn or written to the file.
+    // 0 = none. In one-slot, file-off RAM parking every kept conversation carries its key, the old live state is
+    // parked under that key, and only a same-key parked state can be reused. Disk and shared-slot paths retain
+    // their unsteered-only rule; no steered state is written to the file.
     void set_steer(uint32_t key);
     // After a failure: nothing of the live conversation is trusted (the kept ones stay).
     void drop();

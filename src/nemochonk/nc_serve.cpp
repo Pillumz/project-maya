@@ -1586,6 +1586,7 @@ struct serve_session::impl {
         c.keep_min      = o.keep_min;
         c.keep_points   = o.keep_points;
         c.keep_branches = o.parallel <= 1 && o.keep_max > 0 && o.keep_file.empty();
+        c.one_slot      = o.parallel <= 1;
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
