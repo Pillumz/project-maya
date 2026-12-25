@@ -129,4 +129,11 @@ if(Python3_Interpreter_FOUND)
                      --engine "$<TARGET_FILE:maya-nemochonk>"
              WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_steer_parking.py")
+    add_test(NAME nc_test_steer_parking
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_steer_parking.py"
+                     --engine "$<TARGET_FILE:maya-nemochonk>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+    set_tests_properties(nc_test_steer_parking PROPERTIES TIMEOUT 180)
+  endif()
 endif()

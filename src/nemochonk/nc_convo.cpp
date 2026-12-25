@@ -212,6 +212,7 @@ struct convo_pool::state {
         std::vector<kept_point>   pts;
         uint64_t                  used   = 0;
         bool                      pinned = false;
+        uint32_t                  steer  = 0;  // the setting this RAM state was read with
 
         uint64_t bytes() const {
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
@@ -270,7 +271,9 @@ struct convo::impl {
     std::vector<int64_t> plan_roots;  // the root points planned for the read in flight
     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
 
-    // the steering setting the live and kept conversations were read with (set_steer); 0 = none
+    // The live sequence's setting and the next prompt's setting are separate while a RAM-only switch is pending.
+    // Every kept conversation carries its own key; 0 = none.
+    uint32_t live_steer = 0;
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
     // the live state is the one a read of its inputs from 0 gives, bit for bit (every input read in canonical
@@ -296,12 +299,17 @@ struct convo::impl {
         if (seq < 0) {
             seq = be.seq_new();
             live.clear();
+            live_steer = steer_key;
         }
         return seq;
     }
 
     // --- restore points ----------------------------------------------------------------------------------------
     bool points_on() const { return o.points_max > 0 && o.points_bytes > 0; }
+    bool ram_steer_parking() const {
+        return io && (o.one_slot || o.keep_branches) && o.file.empty() && !pool->shared &&
+               (o.keep_max > 0 || pinned);
+    }
 
     uint64_t cost_at(int64_t pos) const {
         const uint64_t b = be.rp_bytes_at(pos);
@@ -533,10 +541,11 @@ struct convo::impl {
     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
     // is kept and the live one goes on as it is.
     void set_aside(bool move) {
-        if (live.empty() || seq < 0 || steer_key != 0) {  // (a steered conversation is not set aside)
-            return;
+        if (live.empty() || seq < 0 || (live_steer != 0 && !ram_steer_parking())) {
+            return;  // disk and shared-slot paths keep their unsteered-only parking rule
         }
         kept_conv c;
+        c.steer = live_steer;
         try {
             c.hist = live;
             c.pics = filter_pics_before(live_pics, (int64_t) live.size());
@@ -570,6 +579,7 @@ struct convo::impl {
             live_pics.clear();
             pinned      = false;
             canon_state = true;
+            live_steer  = steer_key;
         }
     }
 
@@ -594,6 +604,7 @@ struct convo::impl {
                 add_point(rp, k.root, false, 3, k.canon);
             }
             canon_state = false;  // (0019: its end was not marked; its points carry their own)
+            live_steer  = c.steer;
         } catch (...) {
             free_all_points();
             live.clear();
@@ -627,7 +638,8 @@ struct convo::impl {
         free_all_points();
         live.clear();
         live_pics.clear();
-        pinned = false;
+        pinned     = false;
+        live_steer = steer_key;
         try {
             be.seq_fork(src.get_seq(), get_seq(), rp);
         } catch (const std::exception & e) {
@@ -636,7 +648,8 @@ struct convo::impl {
             return true;  // (the live one is gone already: an empty conversation goes on)
         }
         live.assign(src.live.begin(), src.live.begin() + (ptrdiff_t) at);
-        live_pics = filter_pics_before(src.live_pics, at);
+        live_pics  = filter_pics_before(src.live_pics, at);
+        live_steer = src.live_steer;
         take_here(root);
         say(fmt("maya-nemochonk: slots: copied the first %lld tokens of another conversation (%zu tokens)",
                 (long long) at, src.live.size()));
@@ -651,7 +664,8 @@ struct convo::impl {
         plan_prot.clear();
         written_n = 0;
         get_seq();
-        if (!live.empty()) {
+        const bool live_matches = live.empty() || live_steer == steer_key;
+        if (!live.empty() && live_matches) {
             be.seq_idx_restore(seq);   // admission - this conversation's index rows back in VRAM (never refuses)
         }
         for (point & p : pts) {
@@ -660,13 +674,18 @@ struct convo::impl {
         const int64_t n = (int64_t) ids.size();
 
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
+        int64_t r_live  = (!cold && live_matches)
+                              ? reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics))
+                              : 0;
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
         int64_t r_best = r_live;
         if (io && !cold && (steer_key == 0 || !pool->shared)) {
             for (size_t i = 0; i < kept.size(); ++i) {
+                if (kept[i].steer != steer_key) {
+                    continue;  // identical tokens under another steering setting are not reusable
+                }
                 int64_t       at = -1;
                 const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at,
                                          picture_reuse_cap(kept[i].pics, pics));
@@ -687,7 +706,7 @@ struct convo::impl {
         int64_t src_at = 0;
         if (pool->shared && !cold && points_on()) {
             for (impl * p : pool->peers) {
-                if (p == this || p->seq < 0 || p->live.empty() || p->steer_key != steer_key) {
+                if (p == this || p->seq < 0 || p->live.empty() || p->live_steer != steer_key) {
                     continue;
                 }
                 int64_t       at  = -1;
@@ -716,12 +735,24 @@ struct convo::impl {
                 live_pics.clear();
                 pinned = false;
             }
+            if (!live.empty()) {
+                // A steered live state can only be parked in the RAM-only path. Never overwrite it
+                // with a kept state before that parking attempt has finished.
+                free_all_points();
+                be.seq_clear(seq);
+                live.clear();
+                live_pics.clear();
+                pinned     = false;
+                live_steer = steer_key;
+            }
             try {
                 take_back(c);
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
-            r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
+            r_live = (!live.empty() && live_steer == steer_key)
+                         ? reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics))
+                         : 0;
             // The shared pool retains partial histories upstream. A sole RAM-only slot can
             // borrow the same root; use the actual restored reach and preserve its LRU age.
             if (!live.empty() && (partial || (o.keep_branches && !c.pinned && o.keep_max > 0 &&
@@ -746,6 +777,21 @@ struct convo::impl {
                 r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
             }
         }
+
+        if (!live.empty() && live_steer != steer_key) {
+            // Safety net for a switch whose old state could not be parked (for example, a backend
+            // refused the write). It must never be reached by the new prompt's prefix lookup.
+            free_all_points();
+            be.seq_clear(seq);
+            live.clear();
+            live_pics.clear();
+            pinned      = false;
+            canon_state = true;
+            live_steer  = steer_key;
+            r_live      = 0;
+            at_live     = -1;
+        }
+        live_steer = steer_key;
 
         // bring the live sequence there
         if (at_live >= 0) {
@@ -989,6 +1035,7 @@ struct convo::impl {
         pending_pics.clear();
         pinned      = false;
         canon_state = true;
+        live_steer  = steer_key;
         free_all_points();
         if (seq >= 0) {
             try {
@@ -1026,13 +1073,14 @@ struct convo::impl {
         if (o.file.empty() || !io) {
             return;
         }
-        if (steer_key != 0) {  // (a steered conversation is not written: its setting is not recorded in the file)
+        if (steer_key != 0 || live_steer != 0) {  // the file format has no steering key
             say("maya-nemochonk: slots: the conversation is steered: nothing is written to the file");
             return;
         }
         std::vector<kept_conv> all;
         if (!live.empty() && seq >= 0 && live_pics.empty()) {
             kept_conv c;
+            c.steer = live_steer;
             try {
                 c.hist = live;
                 be.seq_write(seq, c.state);
@@ -1066,6 +1114,9 @@ struct convo::impl {
         uint64_t                          total = head.size() + 8;
         size_t                            n_tok = 0;
         auto                              add   = [&](const kept_conv & c) {
+            if (c.steer != 0) {
+                return;  // never put a RAM-only steered record into the unsteered file format
+            }
             std::vector<uint8_t> body;
             put_conv(body, c);
             std::vector<uint8_t> r;
@@ -1257,6 +1308,7 @@ struct convo::impl {
         tick = std::max<uint64_t>(tick, n_rec);
         kept_limit(SIZE_MAX, 2);  // all save() wrote: the live conversation, keep_max kept ones and a pinned one
         live.clear();
+        live_steer = steer_key;
         say(fmt("maya-nemochonk: slots: read %zu conversation%s from ", taken, taken == 1 ? "" : "s") + o.file +
             (refused ? fmt(" (%zu refused)", refused) : std::string()));
     }
@@ -1285,16 +1337,23 @@ int32_t convo::seq() {
 
 int64_t convo::reach(const std::vector<int32_t> & ids) const {
     int64_t at = -1;
+    if (!p_->live.empty() && p_->live_steer != p_->steer_key) {
+        return 0;
+    }
     return impl::reach(p_->live, p_->live_positions(), ids, &at);
 }
 
 int64_t convo::reach_of(const std::vector<int32_t> & ids) const {
     const impl & P  = *p_;
     int64_t      at = -1;
-    int64_t      r  = impl::reach(P.live, P.live_positions(), ids, &at);
+    int64_t      r  = (!P.live.empty() && P.live_steer != P.steer_key)
+                          ? 0
+                          : impl::reach(P.live, P.live_positions(), ids, &at);
     if (P.io) {
         for (const impl::kept_conv & c : P.kept) {
-            r = std::max(r, impl::reach(c.hist, impl::kept_positions(c), ids, &at));
+            if (c.steer == P.steer_key) {
+                r = std::max(r, impl::reach(c.hist, impl::kept_positions(c), ids, &at));
+            }
         }
     }
     return r;
@@ -1316,10 +1375,31 @@ void convo::written(int32_t tok) {
 
 void convo::set_steer(uint32_t key) {
     impl & P = *p_;
-    if (!P.steer_seen) {
+    if (P.steer_seen && key == P.steer_key) {
+        return;
+    }
+    if (P.ram_steer_parking()) {
+        // Keep the old live key until prepare() has found a same-key parked conversation. Parking
+        // before that lookup would let a full LRU cap evict the conversation this request wants.
         P.steer_seen = true;
         P.steer_key  = key;
-        if (key != 0 && !P.kept.empty() && !P.pool->shared) {  // (the file keeps no record of a conversation's setting)
+        if (P.live.empty()) {
+            P.live_steer = key;
+        }
+        return;
+    }
+
+    const bool first = !P.steer_seen;
+    P.steer_seen = true;
+    if (first && key == 0) {
+        P.steer_key = 0;
+        return;
+    }
+    P.steer_key = key;
+    P.drop();
+    if (first) {
+        if (key != 0 && !P.kept.empty() && !P.pool->shared) {
+            // The existing file format keeps no steering key.
             while (!P.kept.empty()) {
                 P.kept_erase(P.kept.size() - 1);
             }
@@ -1327,12 +1407,7 @@ void convo::set_steer(uint32_t key) {
         }
         return;
     }
-    if (key == P.steer_key) {
-        return;
-    }
-    P.steer_key = key;
-    P.drop();
-    if (P.pool->shared) {  // (the shared ones were all read without steering, and only such a prompt takes one back)
+    if (P.pool->shared) {  // the shared ones were all read without steering
         return;
     }
     const size_t n = P.kept.size();
@@ -1400,7 +1475,7 @@ int64_t convo::share_find(const std::vector<int32_t> & ids, const std::vector<pi
     const int64_t n    = (int64_t) ids.size();
     int64_t       best = 0;
     // the live conversation's points (its sequence still holds their inputs: a point past a cut is freed)
-    if (P.seq >= 0 && !P.live.empty() && P.steer_key == steer) {
+    if (P.seq >= 0 && !P.live.empty() && P.live_steer == steer) {
         const int64_t m   = lcp_of(P.live, ids, std::max<int64_t>(0, picture_reuse_cap(P.live_pics, pics)));
         const int64_t len = P.be.seq_len(P.seq);
         for (size_t i = 0; i < P.pts.size(); ++i) {
@@ -1411,10 +1486,13 @@ int64_t convo::share_find(const std::vector<int32_t> & ids, const std::vector<pi
             }
         }
     }
-    // the kept ones' (never steered: a steered conversation is not set aside)
+    // Disk and shared-slot kept records are unsteered. RAM-only steered records must not be shared.
     if (P.io && steer == 0) {
         for (size_t c = 0; c < P.kept.size(); ++c) {
             const auto &  kc = P.kept[c];
+            if (kc.steer != 0) {
+                continue;
+            }
             const int64_t m  = lcp_of(kc.hist, ids, std::max<int64_t>(0, picture_reuse_cap(kc.pics, pics)));
             for (size_t i = 0; i < kc.pts.size(); ++i) {
                 const auto & q = kc.pts[i];
@@ -1481,7 +1559,8 @@ int64_t convo::prepare_shared(const std::vector<int32_t> & ids, const convo_mark
         P.be.seq_clear(P.seq);
         P.live.clear();
         P.live_pics.clear();
-        P.pinned = false;
+        P.pinned   = false;
+        P.live_steer = P.steer_key;
     }
     P.free_all_points();
     try {
