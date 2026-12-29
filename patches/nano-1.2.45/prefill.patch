@@ -1,0 +1,649 @@
+diff --git a/serve/server.py b/serve/server.py
+index 5f61706fbd63adcbde406baa000871cc57f58571..31b8f453daba72e460a006de9643e86d3498722f 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -1508,6 +1508,7 @@ class StrataEngine:
+
+     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
+     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
++    can_prefill = False
+
+     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
+                  env: dict | None = None):
+@@ -1532,6 +1533,7 @@ class StrataEngine:
+         self.max_context = 0
+         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
++        self.can_prefill = False         # never retain capability across restarts
+         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
+         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
+         self._routes_lock = threading.Lock()
+@@ -1585,6 +1587,8 @@ class StrataEngine:
+                     self.max_context = int(f[1])
+                     self.can_stop = "stop" in f[2:]
+                     self.can_pause = "pause" in f[2:]
++                    # restart() merges old INFO keys; only trust this process's READY.
++                    self.can_prefill = self.can_stop and "explify_prefill=1" in f[2:]
+                     self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
+                     break
+         finally:
+@@ -2207,10 +2211,12 @@ class StrataEngine:
+         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
+         return " ablate=1" if sampling.get("ablate") is True else ""
+
+-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++    def generate(self, ids, max_new, sampling, cancel, embeddings=None, *, prefill_only=False):
+         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
+         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
+         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
++        if prefill_only and (not self.can_prefill or self.multi or cancel.is_set()):
++            raise ValueError("prefill unavailable or cancelled")
+         if self.multi:
+             yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings)
+             return
+@@ -2219,8 +2225,9 @@ class StrataEngine:
+         self.progress = None
+         self.prefill_tok_s_mean = None
+         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
+-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
+-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
++        limit = "PREFILL" if prefill_only else str(int(max_new))
++        head = f"GENI {limit}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
++            f"GEN {limit}{self.sampling_keys(sampling or {})}"
+         try:
+             turn_mark("gen_start")
+             if prompt_memo_on():
+@@ -2240,7 +2247,8 @@ class StrataEngine:
+         try:
+             while True:
+                 try:
+-                    line = self.lines.get(timeout=10)
++                    # A speculative read must relinquish the slot promptly if its client disconnects.
++                    line = self.lines.get(timeout=0.5 if prefill_only else 10)
+                 except queue.Empty:
+                     if lp_wait is not None:
+                         t, lp_wait = lp_wait, None
+@@ -6348,7 +6356,7 @@ class Service:
+             return without_reasoning(answer)
+         return answer
+
+-    def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
++    def _answer(self, ids, thinking, tools, max_new, sampling, cancel, *, prefill_only=False) -> Iterator[tuple[str, object]]:
+         """run()'s answer, every event of it."""
+         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
+         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+@@ -6397,7 +6405,7 @@ class Service:
+         called = False                              # it wrote a tool call (then its turn does not end here)
+         pending, tries, sent_call = [], {}, False
+         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
+-        pre_events = parser.feed(prefill) if prefill else []
++        pre_events = parser.feed(prefill) if prefill and not prefill_only else []
+         detok, n, finish = Detokenizer(self.tok), 0, "length"
+         reasoning_tokens = 0
+         note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
+@@ -6461,6 +6469,8 @@ class Service:
+                     print(f"[maya] this request waited {waited:.0f} s for the engine "
+                           f"({self.fifo.waiting()} request(s) behind it)", flush=True)
+                 if cancel.is_set():
++                    if prefill_only:
++                        raise ValueError("prefill cancelled while queued")
+                     yield "done", {"finish": "cancel", "completion_tokens": 0}
+                     return
+                 if self.stopping:
+@@ -6486,6 +6496,28 @@ class Service:
+                     self.last_request_at = time.time()
+                 before = getattr(self.engine, "last", None)
+                 last_print = time.time()
++                if prefill_only:
++                    # Same FIFO, status, GENI file and steering as a real turn. Bypass answer parsing,
++                    # retries and continuations (including any required tool's opening in the prompt).
++                    finish = "error"
++                    gen = self.engine.generate(ids, max_new, sampling, cancel, embeddings=emb, prefill_only=True)
++                    with contextlib.closing(gen):
++                        for token in gen:
++                            if token is not None:
++                                raise ValueError("unexpected token during prefill")
++                            last_print = self._progress(last_print, stat=stat)
++                            with self.status_lock:
++                                stat.progress = self.engine.progress
++                                stat.prefill_tok_s_mean = self.engine.prefill_tok_s_mean
++                            yield "ping", None
++                    last = self.engine.last
++                    if (cancel.is_set() or last is before or last.get("finish") != "prefill" or
++                            last.get("generated") != 0 or last.get("decode_ms") != 0 or
++                            last.get("prompt_tokens") != len(ids)):
++                        raise ValueError("engine did not confirm prefill")
++                    finish = "stop"
++                    yield "done", {"finish": finish, "completion_tokens": 0, "reused": last.get("reused")}
++                    return
+                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
+                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
+                 req_budget = request_think_budget(sampling)
+@@ -8062,7 +8094,7 @@ def make_handler(svc: Service):
+             except OSError:
+                 self.close_connection = True                 # (the download goes on without the client)
+
+-        def _stream_start(self, content_type: str):
++        def _stream_start(self, content_type: str, *, prefill_only=False):
+             # token frames are small and flushed as they come; Nagle would otherwise hold one
+             # for the peer's delayed ACK (~40 ms) on its way to the client.
+             try:
+@@ -8080,6 +8112,8 @@ def make_handler(svc: Service):
+             self.send_header("Content-Type", content_type)
+             self.send_header("Cache-Control", "no-cache")
+             self.send_header("X-Accel-Buffering", "no")
++            if prefill_only:
++                self.send_header("X-Explify-Prefill", "1")
+             if chunked:
+                 self.send_header("Transfer-Encoding", "chunked")
+                 self.send_header("Connection", "keep-alive")
+@@ -8635,6 +8669,8 @@ def make_handler(svc: Service):
+                         s["tokens_per_s"] = round(svc._tok_s(), 1)
+                         s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
+                 s.pop("started", None)
++                if self._prefill_available():
++                    s["explify_prefill"] = True
+                 self._json(200, s)
+             elif path in ("/v1/models", "/models"):
+                 if self._authorized():
+@@ -8676,6 +8712,13 @@ def make_handler(svc: Service):
+             else:
+                 self._json(404, {"error": {"message": "not found"}})
+
++        def _prefill_available(self):
++            # The fleet's private, API-only Maya. Angelina's authenticated Unix bridge also ends on loopback.
++            return (not getattr(svc, "web_ui", True) and not self.headers.get("Origin") and
++                    self.client_address and self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and
++                    getattr(svc.template, "nemochonk", False) and isinstance(svc.engine, StrataEngine) and
++                    svc.engine.can_prefill and not svc.engine.multi and svc.engine.alive())
++
+         def _foreign_page(self) -> bool:
+             """A browser page on another site (its Origin neither this server nor in cors_origins): it can post a
+             text/plain body with no CORS preflight (CSRF), so it is refused before anything runs.  curl and the SDKs
+@@ -8794,6 +8837,18 @@ def make_handler(svc: Service):
+                 turn_mark("json")
+                 if not isinstance(req, dict):
+                     raise ValueError("the request body must be a JSON object")
++                if "explify_prefill" in req:
++                    if (path != "/v1/chat/completions" or req["explify_prefill"] is not True or
++                            req.get("stream") is not True or type(req.get("max_tokens")) is not int or
++                            req["max_tokens"] != 1 or not isinstance(req.get("stream_options"), dict) or
++                            req["stream_options"].get("include_usage") is not True or
++                            any(k in req for k in ("max_completion_tokens", "strata_resume", "strata_mcp"))):
++                        raise ValueError("invalid private prefill request")
++                    # _authorized already checked configured keys. The keyless fleet listener uses Bearer local.
++                    if not svc.api_key and self.headers.get("Authorization") != "Bearer local":
++                        raise BadBody(403, "private prefill requires manager authorization")
++                    if not self._prefill_available():
++                        raise BadBody(503, "private prefill unavailable")
+                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
+                     self._json(200, svc.count_tokens(req))
+                     return
+@@ -8831,7 +8886,19 @@ def make_handler(svc: Service):
+                         text_limit=text_file_limit(svc.engine.max_context),
+                         **({"text_only": svc.text_only()} if svc.text_only() else {}))   # (GLM-5.3's words)
+                 if path == "/v1/chat/completions":
+-                    self._openai(req)
++                    if req.pop("explify_prefill", False):
++                        cancel = threading.Event()
++                        stop_watch = watch_client(self, cancel)
++                        svc.embeddings.path = None
++                        try:
++                            self._openai(req, prefill_cancel=cancel)
++                        finally:
++                            stop_watch()
++                            # Also covers context overflow after image preparation and failed header writes.
++                            if svc.embeddings.path:
++                                Path(svc.embeddings.path).unlink(missing_ok=True)
++                    else:
++                        self._openai(req)
+                 elif path == "/v1/responses":
+                     self._responses(req)
+                 elif path == "/v1/messages":
+@@ -9143,7 +9210,8 @@ def make_handler(svc: Service):
+                 if emb:
+                     Path(emb).unlink(missing_ok=True)
+
+-        def _openai(self, req):
++        def _openai(self, req, *, prefill_cancel=None):
++            prefill_only = prefill_cancel is not None
+             req = svc.with_shared(req, "openai")
+             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
+@@ -9162,7 +9230,8 @@ def make_handler(svc: Service):
+                 use_mcp = bool(extra)
+                 tools = (tools or []) + extra or None
+             turn_mark("prepare_start")
+-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
++            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=prefill_cancel,
++                                                  guard=svc._loop_guard_on(req))
+             turn_mark("prepared")
+             if kw.get("_prefill"):                             # a required tool call starts the answer
+                 req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+@@ -9171,10 +9240,13 @@ def make_handler(svc: Service):
+             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
+             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+-            cancel = threading.Event()
+-            stop_watch = watch_client(self, cancel) if not (req.get("stream") and req.get("strata_resume") is True) else None
++            cancel = prefill_cancel if prefill_only else threading.Event()
++            stop_watch = None if prefill_only or (req.get("stream") and req.get("strata_resume") is True) else \
++                watch_client(self, cancel)
+             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                {t["name"] for t in extra}) if use_mcp else None
++            if prefill_only:
++                run = svc._answer(ids, thinking, tools, max_new, req, cancel, prefill_only=True)
+             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+             if not req.get("stream"):
+                 try:
+@@ -9192,7 +9264,10 @@ def make_handler(svc: Service):
+                 self._sse()
+                 self._stream_job(job, 0)
+                 return
+-            self._sse()
++            if prefill_only:
++                self._stream_start("text/event-stream", prefill_only=True)
++            else:
++                self._sse()
+             try:
+                 for c in chunks:
+                     if c is None:
+@@ -9220,6 +9295,8 @@ def make_handler(svc: Service):
+                 except OSError:
+                     self.close_connection = True
+             finally:
++                if prefill_only:
++                    run.close()  # release the FIFO only after STOP and drain, even on a failed SSE write
+                 if stop_watch:
+                     stop_watch()
+
+diff --git a/serve/test_explify_prefill.py b/serve/test_explify_prefill.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b52fa22b1aca91f4721f63ec3a7d149eac887343
+--- /dev/null
++++ b/serve/test_explify_prefill.py
+@@ -0,0 +1,170 @@
++"""Offline Chat -> StrataEngine tests: in-memory HTTP, simulated child process, no listener."""
++import io
++import json
++import queue
++import tempfile
++import threading
++import unittest
++from pathlib import Path
++from unittest.mock import Mock, patch
++
++from serve import nemochonk_vision as vision, server
++from serve.test_nemochonk_frontend import NemoTok, TPL_PATH
++
++
++class PrefillTest(unittest.TestCase):
++    def setUp(self):
++        self.commands = []
++        self.reply = "prefill"
++        self.token = False
++        self.proc = Mock(stdout=io.StringIO("INFO engine_kind=nemochonk ablate=1\n"
++                                           "READY 32768 stop pause explify_prefill=1\n"))
++        self.proc.poll.return_value = None
++        self.proc.stdin.write.side_effect = self.write_command
++        with patch.object(server.subprocess, "Popen", return_value=self.proc), patch.object(server, "track_spawned"), \
++                patch.object(server.StrataEngine, "_pump"):
++            self.engine = server.StrataEngine("maya-nemochonk", [])
++        self.svc = server.Service(self.engine, NemoTok(), server.ChatTemplate(TPL_PATH), "mistral-5-nano")
++        self.svc.web_ui = False
++        self.svc.ablate_model_name = "mistral-5-nano-uncensored"
++        self.req = dict(messages=[{"role": "user", "content": "read the time"}], reasoning_effort="high",
++                        tools=[{"type": "function", "function": {"name": "clock", "parameters": {"type": "object"}}}],
++                        stream=True, stream_options={"include_usage": True}, max_tokens=1, explify_prefill=True)
++
++    def write_command(self, line):
++        fields = line.split()
++        self.commands.append(fields)
++        if fields == ["STOP"]:
++            return
++        if fields[0] == "GENI":
++            self.picture = Path(fields[-2]).read_bytes()
++        n = len(fields[-1].split(","))
++        self.engine.lines.put(f"PP {n} {n} 1 100 3")
++        if self.token or fields[1] != "PREFILL":
++            self.engine.lines.put("T 65")
++        end = f"0 {n} 1 0 {self.reply}" if fields[1] == "PREFILL" else f"1 {n} 1 1 length"
++        self.engine.lines.put(f"DONE {end} 0 0 3 0 0")
++
++    def http(self, doc=None, key="local", host="127.0.0.1", broken=False, path=None):
++        cls = server.make_handler(self.svc)
++        h = cls.__new__(cls)
++        h.client_address = (host, 9000)
++        h.connection = Mock()
++        body = json.dumps(doc).encode() if doc is not None else b""
++        route = ("POST " + (path or "/v1/chat/completions")) if body else "GET /status"
++        h.rfile = io.BytesIO(f"{route} HTTP/1.0\r\nAuthorization: Bearer {key}\r\n"
++                             f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
++        h.wfile = io.BytesIO()
++        if broken:
++            h._stream_keepalive = Mock(side_effect=BrokenPipeError)
++        with patch.object(server, "watch_client", return_value=Mock()):
++            h.handle_one_request()
++        head, data = h.wfile.getvalue().decode().split("\r\n\r\n", 1)
++        return int(head.split()[1]), head, data
++
++    def test_both_modes_and_identical_prompt(self):
++        self.assertIs(json.loads(self.http()[2])["explify_prefill"], True)
++        for ablate in (False, True):
++            req = dict(self.req, ablate=ablate)
++            status, head, data = self.http(req)
++            self.assertEqual(status, 200, data)
++            self.assertIn("X-Explify-Prefill: 1", head)
++            self.assertTrue(data.endswith("data: [DONE]\n\n"))
++            chunks = [json.loads(line[6:]) for line in data.splitlines() if line.startswith("data: {")]
++            self.assertTrue(all(c["object"] == "chat.completion.chunk" and not c["choices"][0]["delta"].get("content")
++                                and not c["choices"][0]["delta"].get("tool_calls") for c in chunks), data)
++            last = chunks[-1]
++            self.assertEqual(last["model"], self.svc.ablate_model_name if ablate else self.svc.model)
++            self.assertEqual(last["choices"][0]["finish_reason"], "stop")
++            cmd = self.commands[-1]
++            self.assertEqual(cmd[:2], ["GEN", "PREFILL"])
++            self.assertEqual("ablate=1" in cmd, ablate)
++            n = len(cmd[-1].split(","))
++            self.assertEqual(last["usage"], dict(prompt_tokens=n, completion_tokens=0, total_tokens=n,
++                                                  prompt_tokens_details={"cached_tokens": 3}))
++            del req["explify_prefill"]
++            status, head, data = self.http(req)
++            self.assertEqual(status, 200, data)
++            self.assertNotIn("X-Explify-Prefill", head)
++            self.assertEqual(self.commands[-1][:2], ["GEN", "1"])
++            self.assertEqual(self.commands[-1][-1], cmd[-1])
++            self.assertIn('"completion_tokens": 1', data)
++
++    def test_private_image_prompt_and_cleanup(self):
++        self.svc.api_key = "temporary-peer-key"
++        with tempfile.TemporaryDirectory() as tmp:
++            g = vision.Geometry(image_token=NemoTok.special_tokens["[IMG]"])
++            self.svc.vision = vision.Vision(g, Path(tmp), lambda src: b"")
++            self.svc.vision.picture = Mock(return_value=vision.Picture(28, 28, bytes(28 * 28 * 3), 1, 1))
++            parts = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
++                     {"type": "text", "text": "look"}]
++            req = dict(self.req, messages=[{"role": "user", "content": parts}], ablate=True)
++            self.assertEqual(self.http(req)[0], 401)
++            status, _, data = self.http(req, key=self.svc.api_key)
++            self.assertEqual(status, 200, data)
++            self.assertEqual(self.commands[-1][:2], ["GENI", "PREFILL"])
++            self.assertTrue(self.picture.startswith(b"MMI1"))
++            self.assertIn('"completion_tokens": 0', data)
++            self.assertEqual(list(Path(tmp).iterdir()), [])
++            picture = self.picture
++            del req["explify_prefill"]
++            status, _, data = self.http(req, key=self.svc.api_key)
++            self.assertEqual(status, 200, data)
++            self.assertEqual(self.commands[-1][:2], ["GENI", "1"])
++            self.assertEqual(self.commands[-1][-1], self.commands[-2][-1])
++            self.assertEqual(self.picture, picture)
++            self.assertEqual(list(Path(tmp).iterdir()), [])
++
++    def test_invalid_requests_never_reach_child(self):
++        for patch_req in ({"explify_prefill": v} for v in (False, 1, "true", None)):
++            self.assertEqual(self.http(dict(self.req, **patch_req))[0], 400)
++        for patch_req in ({"max_tokens": True}, {"max_tokens": 2}, {"stream": False}, {"stream_options": {}},
++                          {"max_completion_tokens": 1}, {"strata_resume": True}, {"strata_mcp": True}):
++            self.assertEqual(self.http(dict(self.req, **patch_req))[0], 400)
++        self.assertEqual(self.http(self.req, path="/v1/responses")[0], 400)
++        self.assertEqual(self.http(self.req, key="wrong")[0], 403)
++        self.assertEqual(self.http(self.req, host="192.0.2.1")[0], 503)
++        self.svc.web_ui = True
++        self.assertEqual(self.http(self.req)[0], 503)
++        self.svc.web_ui = False
++        # Simulate a restart into an old engine. A stale INFO key alone cannot authorize the private request.
++        self.proc.stdout = io.StringIO("INFO engine_kind=nemochonk explify_prefill=1\nREADY 32768 stop pause\n")
++        with patch.object(server.subprocess, "Popen", return_value=self.proc), patch.object(server, "track_spawned"), \
++                patch.object(server.StrataEngine, "_pump"):
++            self.engine.__init__("maya-nemochonk", [])
++        self.assertNotIn("explify_prefill", json.loads(self.http()[2]))
++        self.assertEqual(self.http(self.req)[0], 503)
++        self.assertEqual(self.commands, [])
++
++    def test_disconnect_stops_and_drains_before_next_turn(self):
++        self.http(self.req, broken=True)
++        self.assertEqual(self.commands[-1], ["STOP"])
++        self.assertTrue(self.engine.lines.empty())
++        self.assertFalse(self.svc.status["busy"])
++        self.assertIn('"finish_reason": "stop"', self.http(self.req)[2])
++
++    def test_cancel_while_engine_silent(self):
++        cancel = threading.Event()
++        waits = []
++        def get(timeout):
++            waits.append(timeout)
++            if len(waits) == 1:
++                cancel.set()
++                raise queue.Empty
++            return "DONE 0 3 1 0 cancel 0 0 0 0 0"
++        with patch.object(self.engine.lines, "get", side_effect=get):
++            with self.assertRaisesRegex(ValueError, "did not confirm"):
++                list(self.svc._answer([1, 2, 3], False, [], 1, {}, cancel, prefill_only=True))
++        self.assertLessEqual(waits[0], 0.5)
++        self.assertEqual(self.commands[-1], ["STOP"])
++        self.assertEqual(self.engine.last["finish"], "cancel")
++        self.assertFalse(self.svc.status["busy"])
++
++    def test_unconfirmed_or_generated_never_succeeds(self):
++        for self.reply, self.token in (("length", False), ("cancel", False), ("prefill", True)):
++            data = self.http(self.req)[2]
++            self.assertIn('"error"', data)
++            self.assertNotIn('"usage"', data)
++            self.assertNotIn('"finish_reason": "stop"', data)
++            self.assertNotIn('"content": "A"', data)
++            self.assertTrue(self.engine.lines.empty())
+diff --git a/src/nemochonk/nc_serve.cpp b/src/nemochonk/nc_serve.cpp
+index 7d0c5d16216702f4398f0175cea4ea5fb04ed9f2..3c537060aba24f33aa191ab088f9aec4b20d5a58 100644
+--- a/src/nemochonk/nc_serve.cpp
++++ b/src/nemochonk/nc_serve.cpp
+@@ -406,7 +406,7 @@ bool in_table(const std::vector<int32_t> & ids, int32_t id) {
+
+ // Parses a GEN / GENI line into r. Returns "" or the reason it is refused (one sentence for the ERR line).
+ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_max, const draft_params & draft,
+-                      std::vector<field> & f, gen_req & r) {
++                      std::vector<field> & f, gen_req & r, bool allow_prefill = false) {
+     r.reset();
+     r.draft = draft;
+     split(line, f);
+@@ -422,10 +422,13 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
+         return "the prompt's ids: " + err;
+     }
+     r.n_ids = (int64_t) r.ids.size();
+-    if (!to_i64_sat(f[1].b, f[1].e, r.max_new)) {  // (a huge one is refused by the room check, 4.9)
++    // Unknown key=value extensions are ignored by older engines. Use a non-numeric max_new so they refuse
++    // the request instead of sampling. Only this spelling can select the internal zero-token path.
++    if (allow_prefill && f[1].is("PREFILL")) {
++        r.max_new = 0;
++    } else if (!to_i64_sat(f[1].b, f[1].e, r.max_new)) {
+         return strf("max_new '%.*s' is not a whole number", (int) std::min<ptrdiff_t>(f[1].e - f[1].b, 40), f[1].b);
+-    }
+-    if (r.max_new < 1) {
++    } else if (r.max_new < 1) {
+         return strf("max_new must be at least 1, not %lld", (long long) r.max_new);
+     }
+     if (r.geni) {
+@@ -1145,6 +1148,8 @@ std::string serve_ready_line(const backend & be, const serve_options & opt) {
+     std::string l = strf("READY %lld stop pause", (long long) context_of(be, opt));
+     if (opt.parallel > 1) {
+         l += strf(" multi=%d", opt.parallel);
++    } else if (!opt.no_reuse) {
++        l += " explify_prefill=1";
+     }
+     return l;
+ }
+@@ -2175,7 +2180,8 @@ struct serve_session::impl {
+             ~watch() { p.wd_req.store(-1); }
+         } watching(*this, idx);
+         gen_req &             r  = req;
+-        std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fields, r);
++        std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fields, r, !opt.no_reuse);
++        const bool prefill_only = r.max_new == 0;
+         // len(ids) + max_new + 8 > context, without the sum: max_new may be as large as int64 (n_ctx and the ids are
+         // far below that, so the room cannot overflow)
+         const int64_t room = n_ctx - 8 - (int64_t) r.ids.size();
+@@ -2184,7 +2190,7 @@ struct serve_session::impl {
+                        "free: there is room for %lld new tokens", (long long) r.ids.size(), (long long) r.max_new,
+                        (long long) n_ctx, (long long) std::max<int64_t>(0, room));
+         }
+-        if (why.empty()) {
++        if (why.empty() && !prefill_only) {
+             try {
+                 smp.reset(r.sp, r.has_seed ? r.seed : sampler::entropy_seed());
+             } catch (const std::exception & e) {
+@@ -2254,8 +2260,7 @@ struct serve_session::impl {
+
+                 // the prompt: its pieces (a picture's rows among the text's tokens), one PP line per step; the control
+                 // lines are looked at between steps
+-                ao.logits     = logits_mode::last;
+-                ao.logits_out = &logits;
++                ao.logits_out = prefill_only ? nullptr : &logits;
+                 ao.chunk      = opt.prefill_chunk;
+                 logits.clear();
+                 int64_t done_before = 0;  // the inputs of the pieces before this one (from `reused` on)
+@@ -2268,7 +2273,7 @@ struct serve_session::impl {
+                     const int64_t skip = std::max<int64_t>(0, reused - pc.at);
+                     seq_input     pin;
+                     pin.n = pc.n - skip;
+-                    ao.logits = (pi + 1 == plan.pieces.size()) ? logits_mode::last : logits_mode::none;
++                    ao.logits = (!prefill_only && pi + 1 == plan.pieces.size()) ? logits_mode::last : logits_mode::none;
+                     if (pc.tokens) {
+                         pin.tokens = pc.tokens + skip;
+                         pin.pos    = pc.pos ? pc.pos + skip : nullptr;
+@@ -2298,7 +2303,11 @@ struct serve_session::impl {
+                 prompt_ms = ms_between(t0, clk::now());
+                 t_dec     = clk::now();
+
+-                if (stopped_by == halt::none && !out_broken && read == n - reused) {
++                const bool complete = stopped_by == halt::none && !out_broken && read == n - reused;
++                if (complete && prefill_only) {
++                    // cv.read already committed the prompt and its restore points. No decoder, drafts or sample.
++                    finish = "prefill";
++                } else if (complete) {
+                     if (logits.size() != n_vocab) {
+                         throw error(strf("the backend gave %zu logits for a vocabulary of %u", logits.size(),
+                                          n_vocab));
+@@ -2449,7 +2458,7 @@ struct serve_session::impl {
+         } else if (stopped_by != halt::none && std::string(finish) == "cancel") {
+             fin += strf(" (%s)", halt_name(stopped_by));
+         }
+-        const bool drafted = r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
++        const bool drafted = !prefill_only && r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
+         if (drafted) {
+             fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends, "
+                         "draft %sms verify %sms",
+diff --git a/tests/nemochonk/test_robust.cpp b/tests/nemochonk/test_robust.cpp
+index 41cfff3f377e342e8c27773fffd97959a43269dd..e34afed7c0462c4ea0ca8d89e737c827b9ebba0d 100644
+--- a/tests/nemochonk/test_robust.cpp
++++ b/tests/nemochonk/test_robust.cpp
+@@ -249,6 +249,9 @@ class MockBackend final : public nc::backend {
+     int prompt_ms = 0;  // how long an append of more than one input takes
+     int seq_calls = 0;
+     mutable int counters_calls = 0;
++    std::vector<int64_t> prompt_only;
++    std::vector<bool> projected;
++    std::map<int32_t, int64_t> restore_lengths;
+
+     MockBackend() {
+         info_.name = "mock";
+@@ -289,6 +292,14 @@ class MockBackend final : public nc::backend {
+         counters_.inputs += (uint64_t) in.n;
+         nc::append_result r;
+         r.n_done = in.n;
++        if (opt.logits == nc::logits_mode::none) {
++            prompt_only.push_back(in.n);
++            projected.push_back(opt.ablate);
++        }
++        for (auto pos : opt.snap_at) {
++            restore_lengths[++rp_id_] = pos;
++            r.snaps.push_back(nc::restore_point{rp_id_, pos, 64});
++        }
+         if (opt.logits_out && opt.logits != nc::logits_mode::none) {
+             const size_t rows = opt.logits == nc::logits_mode::all ? (size_t) in.n : 1u;
+             opt.logits_out->assign(rows * info_.n_vocab, 0.0f);
+@@ -298,9 +309,12 @@ class MockBackend final : public nc::backend {
+         }
+         return r;
+     }
+-    nc::restore_point rp_take(int32_t seq) override { return nc::restore_point{++rp_id_, seq_lens_[(size_t) seq], 64}; }
+-    void rp_free(int32_t) override {}
+-    void seq_restore(int32_t, int32_t) override {}
++    nc::restore_point rp_take(int32_t seq) override {
++        restore_lengths[++rp_id_] = seq_len(seq);
++        return nc::restore_point{rp_id_, seq_len(seq), 64};
++    }
++    void rp_free(int32_t id) override { restore_lengths.erase(id); }
++    void seq_restore(int32_t seq, int32_t id) override { seq_lens_.at(seq) = restore_lengths.at(id); }
+
+   private:
+     nc::backend_info     info_;
+@@ -388,6 +402,61 @@ class GatedInBuf final : public std::streambuf {
+     bool        sent_tail_ = false;
+ };
+
++void test_prefill_only() {
++    MockBackend be;
++    nc::serve_options opt;
++    opt.n_ctx = 64;
++    opt.end_ids = {1};
++    opt.ablate_loaded = true;
++    opt.ablate_default = false;
++    opt.watchdog_s = 0.0;
++    SyncGate gate;
++    std::string text;
++    GatedOutBuf obuf(text, gate);
++    GatedInBuf ibuf(
++        "GEN PREFILL 2,3,4,5\n"
++        "GEN PREFILL 2,3,4,5,6\n"                    // append just the suffix
++        "GEN PREFILL ablate=1 2,3,4,5,6\n"           // different steering: start cold
++        "GEN 1 ablate=1 temperature=0 2,3,4,5,6\n",  // same prompt: restore length - 1
++        4, "QUIT\n", gate);
++    std::istream in(&ibuf);
++    std::ostream out(&obuf);
++    std::ostringstream log;
++    nc::serve_session sess(be, opt, in, out, log);
++    check(sess.run() == 0, "prefill_session");
++    gate.close();
++    check(text.find(" explify_prefill=1") != std::string::npos, "prefill_capability", text);
++    check(be.prompt_only == std::vector<int64_t>{4, 1, 5} && be.projected == std::vector<bool>{false, false, true},
++          "prefill_no_logits_and_steering", text);
++    check(be.counters().inputs == 11, "prefill_no_decode_append", text);
++    std::istringstream lines(text);
++    std::string line;
++    int done = 0, tokens = 0;
++    while (std::getline(lines, line)) {
++        if (line.rfind("T ", 0) == 0) {
++            ++tokens;
++            check(done == 3 && line == "T 2", "prefill_no_sample", text);
++        }
++        if (line.rfind("DONE ", 0) == 0) {
++            std::istringstream row(line);
++            std::string tag, finish;
++            int generated, prompt, kept, offered, reused;
++            double pp_ms, decode_ms;
++            check((row >> tag >> generated >> prompt >> pp_ms >> decode_ms >> finish >> kept >> offered >> reused) &&
++                  prompt == (done == 0 ? 4 : 5) && reused == (done % 2 ? 4 : 0) &&
++                  (done == 3 ? generated == 1 : generated == 0 && finish == "prefill" && decode_ms == 0),
++                  "prefill_done_and_reuse", line);
++            ++done;
++        }
++    }
++    check(done == 4 && tokens == 1 && text.find("ERR ") == std::string::npos, "prefill_then_normal", text);
++    opt.parallel = 2;
++    check(nc::serve_ready_line(be, opt).find("explify_prefill") == std::string::npos, "prefill_no_multi");
++    opt.parallel = 1;
++    opt.no_reuse = true;
++    check(nc::serve_ready_line(be, opt).find("explify_prefill") == std::string::npos, "prefill_needs_reuse");
++}
++
+ void test_serve_robustness() {
+     // 1. Bad user inputs: empty prompt, max_new=0, OOB token id -> clean ERR + DONE, session stays alive
+     {
+@@ -608,6 +677,7 @@ int main() {
+     test_mmproj_guards(dir);
+     test_mmi1_guards();
+     test_serve_robustness();
++    test_prefill_only();
+     test_direct_file_and_profile(dir);
+
+     std::filesystem::remove_all(dir, ec);
